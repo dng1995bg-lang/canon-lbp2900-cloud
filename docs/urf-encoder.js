@@ -72,19 +72,33 @@ export class UrfLineEncoder {
 
   addRows(rgba, rows) {
     const w = this.width;
+    // Fast 32-bit view: checks pure-white rows (0xFFFFFFFF on little-endian) in nanoseconds
+    const px32 = new Uint32Array(rgba.buffer, rgba.byteOffset, rows * w);
+    const white = this.white;
     for (let y = 0; y < rows; y++) {
       const row = this.next;
-      const base = y * w * 4;
+      const base = y * w;
       if (this.gray) {
+        let allWhite = true;
         for (let x = 0; x < w; x++) {
-          const i = base + x * 4;
-          // Rec. 601 luminance (white stays 255)
-          row[x] = (77 * rgba[i] + 150 * rgba[i + 1] + 29 * rgba[i + 2]) >>> 8;
+          const v = px32[base + x];
+          if (v === 0xffffffff) {
+            row[x] = 0xff;
+          } else {
+            allWhite = false;
+            row[x] = (77 * (v & 0xff) + 150 * ((v >>> 8) & 0xff) + 29 * ((v >>> 16) & 0xff)) >>> 8;
+          }
         }
+        if (allWhite && this.have && this.repeat < 255 && this._curAllWhite) {
+          this.lines++;
+          this.repeat++;
+          continue;
+        }
+        this._nextAllWhite = allWhite;
       } else {
+        this._nextAllWhite = false;
         for (let x = 0; x < w; x++) {
-          const i = base + x * 4;
-          row[x] = rgba[i] | (rgba[i + 1] << 8) | (rgba[i + 2] << 16);
+          row[x] = px32[base + x] & 0xffffff;
         }
       }
       this._pushLine();
@@ -93,14 +107,20 @@ export class UrfLineEncoder {
 
   addWhite(rows) {
     for (let y = 0; y < rows; y++) {
+      if (this.have && this.repeat < 255 && this._curAllWhite) {
+        this.lines++;
+        this.repeat++;
+        continue;
+      }
       this.next.fill(this.white);
+      this._nextAllWhite = true;
       this._pushLine();
     }
   }
 
   _pushLine() {
     this.lines++;
-    if (this.have && this.repeat < 255 && linesEqual(this.cur, this.next)) {
+    if (this.have && this.repeat < 255 && ((this._curAllWhite && this._nextAllWhite) || linesEqual(this.cur, this.next))) {
       this.repeat++;
       return;
     }
@@ -108,6 +128,7 @@ export class UrfLineEncoder {
     const tmp = this.cur;
     this.cur = this.next;
     this.next = tmp;
+    this._curAllWhite = Boolean(this._nextAllWhite);
     this.have = true;
     this.repeat = 0;
   }
@@ -548,6 +569,7 @@ export async function renderSourceToUrf(source, opts, onProgress) {
 
     const enc = new UrfLineEncoder(W, true);
     const parts = [pageHdr];
+    let lastYield = performance.now();
 
     for (let y0 = 0; y0 < H; y0 += bandH) {
       const rows = Math.min(bandH, H - y0);
@@ -578,7 +600,10 @@ export async function renderSourceToUrf(source, opts, onProgress) {
       }
       for (const c of enc.take()) parts.push(c);
       if (onProgress) onProgress((sIdx + (y0 + rows) / H) / sheets.length, sIdx + 1, sheets.length);
-      await new Promise((r) => setTimeout(r, 0));
+      if (performance.now() - lastYield > 45) {
+        lastYield = performance.now();
+        await new Promise((r) => setTimeout(r, 0));
+      }
     }
 
     for (const c of enc.finish()) parts.push(c);

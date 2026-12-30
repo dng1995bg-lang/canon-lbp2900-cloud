@@ -155,6 +155,42 @@ class CloudPrintServerTests(unittest.TestCase):
         self.assertEqual(idx.status_code, 200)
         self.assertIn("lockOverlay", idx.text)
 
+    def test_long_poll_instant_wakeup_latency(self) -> None:
+        import asyncio
+        import time
+
+        did = "LBP2900-FAST01"
+        pin = "112233"
+        authed = self._login()
+
+        # Register device first
+        r0 = self.client.post("/api/device/poll", json={"device_id": did, "pin": pin, "printer_connected": True})
+        self.assertEqual(r0.status_code, 200)
+
+        async def run_instant_check() -> float:
+            req = server.DevicePollRequest(device_id=did, pin=pin, printer_connected=True, printer_busy=False)
+            poll_task = asyncio.create_task(server.device_poll(req, wait=10))
+            await asyncio.sleep(0.05)  # Ensure ESP32 waiter is parked on asyncio.Event
+            t0 = time.perf_counter()
+            urf_payload = b"UNIRAST\x00\x00\x00\x00\x01" + bytes(32) + b"\x00\x80"
+            # Enqueue job via FastAPI TestClient in worker thread while event loop serves poll_task
+            up = await asyncio.to_thread(
+                authed.post,
+                "/api/portal/jobs/upload",
+                headers={"X-Device-Id": did, "X-Device-Pin": pin},
+                files={"file": ("instant.urf", urf_payload, "image/urf")},
+                data={"name": "Instant Doc", "pages": "1", "copies": "1", "paper": "A4", "dpi": "300"},
+            )
+            self.assertEqual(up.status_code, 200)
+            res = await poll_task
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsNotNone(res["job"])
+            self.assertEqual(res["job"]["name"], "Instant Doc")
+            return elapsed_ms
+
+        ms = asyncio.run(run_instant_check())
+        self.assertLess(ms, 500.0, f"Long-poll wakeup took {ms:.1f} ms (expected < 500 ms)")
+
 
 if __name__ == "__main__":
     unittest.main()

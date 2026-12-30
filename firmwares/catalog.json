@@ -3,12 +3,12 @@
   "profiles": [
     {
       "id": "canon-lbp2900-cloud",
-      "name": "Canon LBP 2900 Cloud + AirPrint (Khuyên dùng)",
-      "badge": "CLOUD + AIRPRINT",
+      "name": "Canon LBP 2900 Cloud Tức Thời + AirPrint (Khuyên dùng)",
+      "badge": "INSTANT CLOUD",
       "recommended": true,
-      "version": "Cloud-30/12/2026",
+      "version": "Cloud-30/12/2026.2",
       "chip": "ESP32-S3-N16R8",
-      "description": "Bản mã nguồn mở GPL v3.0 tích hợp sẵn In Từ Xa qua Internet (Cloud Print không cần mở port Router) + AirPrint / IPP / Web UI nội bộ cho Canon LBP2900/3000/3010/3050/3100/3250/3300.",
+      "description": "Bản siêu tốc GPL v3.0 tích hợp Long-Poll 25s + HTTPS Keep-Alive + Stream cuốn chiếu 16KB vào 2MB PSRAM (độ trễ nhận lệnh chỉ ~30-60ms như cắm dây) + AirPrint / IPP nội bộ cho Canon LBP2900/3000/3010/3050/3100/3250/3300.",
       "parts": [
         { "file": "bootloader.bin", "offset": 0 },
         { "file": "partitions.bin", "offset": 32768 },

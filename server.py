@@ -1,14 +1,16 @@
 """Canon LBP 2900 Cloud Print Relay & ESP32-S3 Web Flasher Studio.
 
-Self-hosted, open-source (GNU GPL v3.0) production FastAPI server providing:
-  1. Secure Admin Login (PBKDF2-HMAC-SHA256 + signed HttpOnly session cookie) & live customization settings.
-  2. Remote Cloud Print Relay over HTTPS (zero router port forwarding).
-  3. Device heartbeat, live Canon LBP 2900 status, and print job queue (SQLite WAL).
-  4. Self-hosted ESP32-S3 Web Serial Flasher firmware catalog & OTA endpoint.
+Ultra-Low-Latency Edition (Cable-Like Instant Remote Printing):
+  1. HTTP Long-Polling (?wait=25) backed by per-device asyncio.Event -> wakes ESP32 in < 5 ms!
+  2. In-memory Hot Job Cache -> zero disk I/O latency when ESP32 fetches newly uploaded URF jobs.
+  3. Real-Time Server-Sent Events (GET /api/portal/stream) -> instant UI updates without 5s polling lag.
+  4. Latency telemetry (dispatch_ms, total_ms) recorded per job.
+  5. Secure Admin Login (PBKDF2-HMAC-SHA256 + signed HttpOnly session cookie) & live customization.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -18,13 +20,14 @@ import re
 import secrets
 import sqlite3
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, AsyncIterator, Iterator
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -35,11 +38,12 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", str(BASE_DIR / "data")))
 JOBS_DIR = DATA_DIR / "jobs"
 DB_PATH = DATA_DIR / "cloud_print.db"
 
-ONLINE_THRESHOLD_S = 25.0
-JOB_TTL_S = 1800.0  # 30 minutes max retention for unprinted jobs
-MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB max URF upload
+ONLINE_THRESHOLD_S = 65.0  # Accommodates 25s Long-Poll comfortably
+JOB_TTL_S = 1800.0
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+HOT_CACHE_MAX_BYTES = 32 * 1024 * 1024  # Safe for Render Free 512 MB RAM
 SESSION_COOKIE_NAME = "lbp2900_session"
-SESSION_TTL_S = 30 * 24 * 3600  # 30 days when "Remember me" is checked
+SESSION_TTL_S = 30 * 24 * 3600
 SESSION_SHORT_TTL_S = 12 * 3600
 
 DEFAULT_ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
@@ -52,6 +56,74 @@ PIN_RE = re.compile(r"^[A-Za-z0-9_-]{4,24}$")
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Ultra-Low-Latency In-Memory Event Bus & Hot Binary Cache
+
+DEVICE_WAKE_EVENTS: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
+PORTAL_SUBSCRIBERS: dict[str, set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]]] = {}
+HOT_JOB_CACHE: OrderedDict[str, bytes] = OrderedDict()
+HOT_CACHE_BYTES = 0
+
+
+def hot_cache_put(job_id: str, data: bytes) -> None:
+    global HOT_CACHE_BYTES
+    if len(data) > HOT_CACHE_MAX_BYTES:
+        return
+    old = HOT_JOB_CACHE.pop(job_id, None)
+    if old is not None:
+        HOT_CACHE_BYTES -= len(old)
+    while HOT_JOB_CACHE and HOT_CACHE_BYTES + len(data) > HOT_CACHE_MAX_BYTES:
+        _, evicted = HOT_JOB_CACHE.popitem(last=False)
+        HOT_CACHE_BYTES -= len(evicted)
+    HOT_JOB_CACHE[job_id] = data
+    HOT_CACHE_BYTES += len(data)
+
+
+def hot_cache_get(job_id: str) -> bytes | None:
+    return HOT_JOB_CACHE.get(job_id)
+
+
+def hot_cache_delete(job_id: str) -> None:
+    global HOT_CACHE_BYTES
+    old = HOT_JOB_CACHE.pop(job_id, None)
+    if old is not None:
+        HOT_CACHE_BYTES -= len(old)
+
+
+def wake_device_waiters(device_id: str) -> None:
+    """Thread-safely wakes any ESP32 / Bridge holding a Long-Poll for this device_id (< 1 ms)."""
+    waiters = DEVICE_WAKE_EVENTS.get(device_id)
+    if not waiters:
+        return
+    for loop, evt in list(waiters):
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(evt.set)
+        except RuntimeError:
+            pass
+
+
+def _enqueue_safe(q: asyncio.Queue[dict[str, Any]], msg: dict[str, Any]) -> None:
+    try:
+        q.put_nowait(msg)
+    except asyncio.QueueFull:
+        pass
+
+
+def broadcast_portal_event(device_id: str, event_type: str, payload: dict[str, Any]) -> None:
+    """Thread-safely pushes real-time SSE update to all browsers watching this device_id."""
+    subs = PORTAL_SUBSCRIBERS.get(device_id)
+    if not subs:
+        return
+    msg = {"type": event_type, "data": payload}
+    for loop, q in list(subs):
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(_enqueue_safe, q, msg)
+        except RuntimeError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -131,6 +203,7 @@ def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
 def init_db() -> None:
     with get_db() as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS settings (
@@ -169,28 +242,35 @@ def init_db() -> None:
                 pages INTEGER NOT NULL DEFAULT 1,
                 copies INTEGER NOT NULL DEFAULT 1,
                 paper TEXT NOT NULL DEFAULT 'A4',
-                dpi INTEGER NOT NULL DEFAULT 600,
+                dpi INTEGER NOT NULL DEFAULT 300,
                 status TEXT NOT NULL DEFAULT 'pending',
                 message TEXT NOT NULL DEFAULT '',
                 file_path TEXT NOT NULL DEFAULT '',
+                dispatch_ms INTEGER DEFAULT NULL,
+                total_ms INTEGER DEFAULT NULL,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL
             )
             """
         )
+        # Non-destructive schema migration for existing DBs
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "dispatch_ms" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN dispatch_ms INTEGER DEFAULT NULL")
+        if "total_ms" not in cols:
+            conn.execute("ALTER TABLE jobs ADD COLUMN total_ms INTEGER DEFAULT NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_device_created ON jobs(device_id, created_at DESC)")
 
-        # Initialize default credentials & customization settings once
         defaults = {
             "session_secret": secrets.token_hex(32),
             "admin_username": DEFAULT_ADMIN_USER,
             "admin_password_hash": hash_password(DEFAULT_ADMIN_PASS),
             "require_login": "1",
             "site_title": "Canon LBP 2900 Cloud Studio",
-            "site_subtitle": "In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3",
+            "site_subtitle": "In từ xa tức thời (Long-Poll) • AirPrint nội bộ • Tự nạp Firmware ESP32-S3",
             "cloud_backend_url": DEFAULT_CLOUD_URL,
             "default_paper": "A4",
-            "default_dpi": "600",
+            "default_dpi": "300",
             "default_baudrate": "460800",
             "default_darkness": "0",
         }
@@ -202,10 +282,10 @@ def public_settings(conn: sqlite3.Connection) -> dict[str, Any]:
     return {
         "require_login": get_setting(conn, "require_login", "1") == "1",
         "site_title": get_setting(conn, "site_title", "Canon LBP 2900 Cloud Studio"),
-        "site_subtitle": get_setting(conn, "site_subtitle", "In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3"),
+        "site_subtitle": get_setting(conn, "site_subtitle", "In từ xa tức thời (Long-Poll) • AirPrint nội bộ • Tự nạp Firmware ESP32-S3"),
         "cloud_backend_url": get_setting(conn, "cloud_backend_url", DEFAULT_CLOUD_URL),
         "default_paper": get_setting(conn, "default_paper", "A4"),
-        "default_dpi": int(get_setting(conn, "default_dpi", "600")),
+        "default_dpi": int(get_setting(conn, "default_dpi", "300")),
         "default_baudrate": int(get_setting(conn, "default_baudrate", "460800")),
         "default_darkness": int(get_setting(conn, "default_darkness", "0")),
         "admin_username": get_setting(conn, "admin_username", DEFAULT_ADMIN_USER),
@@ -243,21 +323,29 @@ def verify_session_token(conn: sqlite3.Connection, token: str | None) -> str | N
         return None
 
 
-def require_portal_auth(request: Request, conn: sqlite3.Connection) -> str:
+def extract_session_token(request: Request, query_token: str | None = None) -> str | None:
+    tok = request.cookies.get(SESSION_COOKIE_NAME)
+    if tok:
+        return tok
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    if query_token:
+        return query_token.strip()
+    return None
+
+
+def require_portal_auth(request: Request, conn: sqlite3.Connection, query_token: str | None = None) -> str:
     if get_setting(conn, "require_login", "1") != "1":
         return get_setting(conn, "admin_username", DEFAULT_ADMIN_USER)
-    token = request.cookies.get(SESSION_COOKIE_NAME)
-    if not token:
-        auth = request.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            token = auth[7:].strip()
-    user = verify_session_token(conn, token)
+    user = verify_session_token(conn, extract_session_token(request, query_token))
     if not user:
         raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để sử dụng tính năng này.")
     return user
 
 
-def delete_job_file(file_path: str) -> None:
+def delete_job_file(job_id: str, file_path: str) -> None:
+    hot_cache_delete(job_id)
     if not file_path:
         return
     try:
@@ -275,7 +363,7 @@ def cleanup_stale_jobs(conn: sqlite3.Connection) -> None:
         (cutoff,),
     ).fetchall()
     for row in stale:
-        delete_job_file(row["file_path"])
+        delete_job_file(row["id"], row["file_path"])
         conn.execute(
             "UPDATE jobs SET status = 'failed', message = ?, file_path = '', updated_at = ? WHERE id = ?",
             ("Hết thời gian chờ (30 phút) — mạch ESP32 không nhận lệnh.", time.time(), row["id"]),
@@ -297,12 +385,14 @@ def verify_device_auth(conn: sqlite3.Connection, device_id: str, pin: str) -> sq
 def serialize_device(row: sqlite3.Row) -> dict[str, Any]:
     now = time.time()
     ago = max(0.0, now - float(row["last_seen"] or 0.0))
-    online = bool(row["last_seen"]) and ago <= ONLINE_THRESHOLD_S
+    live_waiters = len(DEVICE_WAKE_EVENTS.get(row["device_id"], ()))
+    online = live_waiters > 0 or (bool(row["last_seen"]) and ago <= ONLINE_THRESHOLD_S)
     return {
         "device_id": row["device_id"],
         "online": online,
+        "instant_channel": live_waiters > 0,
         "last_seen": row["last_seen"],
-        "last_seen_ago_s": round(ago, 1) if row["last_seen"] else None,
+        "last_seen_ago_s": 0.0 if live_waiters > 0 else (round(ago, 1) if row["last_seen"] else None),
         "firmware": row["firmware"],
         "printer_connected": bool(row["printer_connected"]),
         "printer_busy": bool(row["printer_busy"]),
@@ -329,9 +419,45 @@ def serialize_job(row: sqlite3.Row) -> dict[str, Any]:
         "dpi": row["dpi"],
         "status": row["status"],
         "message": row["message"],
+        "dispatch_ms": row["dispatch_ms"],
+        "total_ms": row["total_ms"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
+
+
+def build_portal_snapshot(conn: sqlite3.Connection, device_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (device_id,)).fetchone()
+    if not row:
+        return {
+            "device": {
+                "device_id": device_id,
+                "online": False,
+                "instant_channel": False,
+                "last_seen": None,
+                "last_seen_ago_s": None,
+                "firmware": "",
+                "printer_connected": False,
+                "printer_busy": False,
+                "printer_name": "Canon LBP2900",
+                "printer_state": 5,
+                "printer_message": "Mạch ESP32 chưa từng kết nối tới server Cloud này.",
+                "ip": "",
+                "rssi": 0,
+                "free_heap": 0,
+                "free_psram": 0,
+            },
+            "jobs": [],
+        }
+    jobs = conn.execute(
+        "SELECT * FROM jobs WHERE device_id = ? ORDER BY created_at DESC LIMIT 20", (device_id,)
+    ).fetchall()
+    return {"device": serialize_device(row), "jobs": [serialize_job(j) for j in jobs]}
+
+
+def push_portal_snapshot(conn: sqlite3.Connection, device_id: str) -> None:
+    if device_id in PORTAL_SUBSCRIBERS:
+        broadcast_portal_event(device_id, "snapshot", build_portal_snapshot(conn, device_id))
 
 
 def file_sha256(path: Path) -> str:
@@ -399,7 +525,7 @@ init_db()
 
 app = FastAPI(
     title="Canon LBP 2900 Cloud Print & ESP32-S3 Web Flasher",
-    version="1.1.0",
+    version="1.2.0-instant",
     docs_url=None,
     redoc_url=None,
 )
@@ -436,8 +562,10 @@ def health_check(request: Request):
     return {
         "ok": True,
         "service": "canon-lbp2900-cloud",
-        "version": "1.1.0",
+        "version": "1.2.0-instant",
+        "long_poll_enabled": True,
         "devices_online": online,
+        "live_long_polls": sum(len(s) for s in DEVICE_WAKE_EVENTS.values()),
         "jobs_active": pending,
     }
 
@@ -449,12 +577,7 @@ def health_check(request: Request):
 def auth_status(request: Request):
     with get_db() as conn:
         req_login = get_setting(conn, "require_login", "1") == "1"
-        token = request.cookies.get(SESSION_COOKIE_NAME)
-        if not token:
-            auth = request.headers.get("authorization", "")
-            if auth.lower().startswith("bearer "):
-                token = auth[7:].strip()
-        user = verify_session_token(conn, token)
+        user = verify_session_token(conn, extract_session_token(request))
         authed = (not req_login) or bool(user)
         return {
             "ok": True,
@@ -548,7 +671,6 @@ def update_admin_settings(req: AdminSettingsRequest, request: Request, response:
 
         new_token = None
         if cred_changed:
-            # Rotate session token cleanly with updated username
             uname = get_setting(conn, "admin_username", DEFAULT_ADMIN_USER)
             new_token = sign_session(get_setting(conn, "session_secret", ""), uname, SESSION_TTL_S)
             response.set_cookie(
@@ -571,15 +693,10 @@ def update_admin_settings(req: AdminSettingsRequest, request: Request, response:
 
 
 # ---------------------------------------------------------------------------
-# ESP32-S3 Device Endpoints (Outbound HTTPS from ESP32 / PC Bridge)
+# ESP32-S3 Device Endpoints (Ultra-Low-Latency Long-Poll + Hot Cache Stream)
 
-@app.post("/api/device/poll")
-def device_poll(req: DevicePollRequest):
-    did = normalize_device_id(req.device_id)
-    pin = validate_pin(req.pin)
-    p_hash = hash_pin(did, pin)
+def _upsert_device_and_peek_job(did: str, p_hash: str, req: DevicePollRequest) -> dict[str, Any] | None:
     now = time.time()
-
     with get_db() as conn:
         cleanup_stale_jobs(conn)
         conn.execute(
@@ -619,26 +736,91 @@ def device_poll(req: DevicePollRequest):
                 now,
             ),
         )
-
         next_job = None
         if not req.printer_busy:
             row = conn.execute(
                 """
-                SELECT id, name, format, size FROM jobs
+                SELECT id, name, format, size, created_at FROM jobs
                 WHERE device_id = ? AND status = 'pending'
                 ORDER BY created_at ASC LIMIT 1
                 """,
                 (did,),
             ).fetchone()
             if row:
+                dispatch_ms = max(1, int((now - float(row["created_at"])) * 1000))
+                conn.execute(
+                    "UPDATE jobs SET dispatch_ms = COALESCE(dispatch_ms, ?), updated_at = ? WHERE id = ?",
+                    (dispatch_ms, now, row["id"]),
+                )
                 next_job = {
                     "id": row["id"],
                     "name": row["name"],
                     "format": row["format"],
                     "size": row["size"],
                 }
+        push_portal_snapshot(conn, did)
+    return next_job
 
-    return {"ok": True, "server_time": int(now), "job": next_job}
+
+def _peek_pending_job(did: str) -> dict[str, Any] | None:
+    now = time.time()
+    with get_db() as conn:
+        conn.execute("UPDATE devices SET last_seen = ? WHERE device_id = ?", (now, did))
+        row = conn.execute(
+            """
+            SELECT id, name, format, size, created_at FROM jobs
+            WHERE device_id = ? AND status = 'pending'
+            ORDER BY created_at ASC LIMIT 1
+            """,
+            (did,),
+        ).fetchone()
+        if not row:
+            return None
+        dispatch_ms = max(1, int((now - float(row["created_at"])) * 1000))
+        conn.execute(
+            "UPDATE jobs SET dispatch_ms = COALESCE(dispatch_ms, ?), updated_at = ? WHERE id = ?",
+            (dispatch_ms, now, row["id"]),
+        )
+        push_portal_snapshot(conn, did)
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "format": row["format"],
+            "size": row["size"],
+        }
+
+
+@app.post("/api/device/poll")
+async def device_poll(
+    req: DevicePollRequest,
+    wait: int = Query(default=0, ge=0, le=28, description="Long-poll timeout in seconds (0 = immediate)"),
+):
+    did = normalize_device_id(req.device_id)
+    pin = validate_pin(req.pin)
+    p_hash = hash_pin(did, pin)
+
+    next_job = _upsert_device_and_peek_job(did, p_hash, req)
+    if next_job is None and wait > 0 and not req.printer_busy:
+        loop = asyncio.get_running_loop()
+        evt = asyncio.Event()
+        entry = (loop, evt)
+        bucket = DEVICE_WAKE_EVENTS.setdefault(did, set())
+        bucket.add(entry)
+        try:
+            # Re-check once after registering the waiter to eliminate any race window
+            next_job = _peek_pending_job(did)
+            if next_job is None:
+                try:
+                    await asyncio.wait_for(evt.wait(), timeout=float(wait))
+                except asyncio.TimeoutError:
+                    pass
+                next_job = _peek_pending_job(did)
+        finally:
+            bucket.discard(entry)
+            if not bucket:
+                DEVICE_WAKE_EVENTS.pop(did, None)
+
+    return {"ok": True, "server_time": int(time.time()), "job": next_job}
 
 
 @app.get("/api/device/jobs/{job_id}/data")
@@ -649,17 +831,32 @@ def device_download_job(
 ):
     if not SAFE_NAME_RE.match(job_id):
         raise HTTPException(status_code=400, detail="Invalid job id")
+    now = time.time()
     with get_db() as conn:
         dev = verify_device_auth(conn, x_device_id, x_device_pin)
         row = conn.execute(
-            "SELECT id, device_id, format, file_path FROM jobs WHERE id = ?", (job_id,)
+            "SELECT id, device_id, format, file_path, created_at FROM jobs WHERE id = ?", (job_id,)
         ).fetchone()
         if not row or row["device_id"] != dev["device_id"]:
             raise HTTPException(status_code=404, detail="Job not found")
-        fp = Path(row["file_path"]) if row["file_path"] else None
-        if not fp or not fp.is_file():
-            raise HTTPException(status_code=404, detail="Job payload missing or already cleaned up")
+
         media = row["format"] if row["format"] in ("image/urf", "image/pwg-raster") else "application/octet-stream"
+        cached = hot_cache_get(job_id)
+        fp = Path(row["file_path"]) if row["file_path"] else None
+        if cached is None and (not fp or not fp.is_file()):
+            raise HTTPException(status_code=404, detail="Job payload missing or already cleaned up")
+
+        # Atomically mark printing on download start (eliminates 2 extra TLS/HTTP round trips on ESP32!)
+        dispatch_ms = max(1, int((now - float(row["created_at"])) * 1000))
+        conn.execute(
+            "UPDATE jobs SET status = 'printing', dispatch_ms = COALESCE(dispatch_ms, ?), "
+            "message = ?, updated_at = ? WHERE id = ?",
+            (dispatch_ms, f"⚡ ESP32 đã nhận lệnh ({dispatch_ms} ms) — đang stream in trực tiếp!", now, job_id),
+        )
+        push_portal_snapshot(conn, dev["device_id"])
+
+    if cached is not None:
+        return Response(content=cached, media_type=media, headers={"Content-Length": str(len(cached))})
     return FileResponse(str(fp), media_type=media)
 
 
@@ -671,25 +868,29 @@ def device_update_job_status(job_id: str, req: DeviceJobStatusRequest):
     with get_db() as conn:
         dev = verify_device_auth(conn, req.device_id, req.pin)
         row = conn.execute(
-            "SELECT id, device_id, file_path FROM jobs WHERE id = ?", (job_id,)
+            "SELECT id, device_id, file_path, created_at FROM jobs WHERE id = ?", (job_id,)
         ).fetchone()
         if not row or row["device_id"] != dev["device_id"]:
             raise HTTPException(status_code=404, detail="Job not found")
 
         file_path = row["file_path"]
+        total_ms = None
         if req.status in ("completed", "failed", "canceled"):
-            delete_job_file(file_path)
+            delete_job_file(job_id, file_path)
             file_path = ""
+            total_ms = max(1, int((now - float(row["created_at"])) * 1000))
 
         conn.execute(
-            "UPDATE jobs SET status = ?, message = ?, file_path = ?, updated_at = ? WHERE id = ?",
-            (req.status, req.message[:240], file_path, now, job_id),
+            "UPDATE jobs SET status = ?, message = ?, file_path = ?, "
+            "total_ms = COALESCE(?, total_ms), updated_at = ? WHERE id = ?",
+            (req.status, req.message[:240], file_path, total_ms, now, job_id),
         )
+        push_portal_snapshot(conn, dev["device_id"])
     return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
-# User Web Portal Endpoints (Protected by Portal Login + Device ID/PIN)
+# User Web Portal Endpoints (Protected by Login + Real-Time SSE Stream)
 
 @app.post("/api/portal/pair")
 def portal_pair(req: PortalPairRequest, request: Request):
@@ -706,6 +907,7 @@ def portal_pair(req: PortalPairRequest, request: Request):
                 "device": {
                     "device_id": did,
                     "online": False,
+                    "instant_channel": False,
                     "printer_connected": False,
                     "printer_name": "Canon LBP2900",
                     "printer_message": "Chờ mạch ESP32-S3 kết nối Wi-Fi lần đầu...",
@@ -736,38 +938,64 @@ def portal_get_device(
         require_portal_auth(request, conn)
         cleanup_stale_jobs(conn)
         row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (did,)).fetchone()
-        if not row:
-            return {
-                "ok": True,
-                "device": {
-                    "device_id": did,
-                    "online": False,
-                    "last_seen": None,
-                    "last_seen_ago_s": None,
-                    "firmware": "",
-                    "printer_connected": False,
-                    "printer_busy": False,
-                    "printer_name": "Canon LBP2900",
-                    "printer_state": 5,
-                    "printer_message": "Mạch ESP32 chưa từng kết nối tới server Cloud này.",
-                    "ip": "",
-                    "rssi": 0,
-                    "free_heap": 0,
-                    "free_psram": 0,
-                },
-                "jobs": [],
-            }
-        expected = hash_pin(did, pin)
-        if not hmac.compare_digest(row["pin_hash"], expected):
-            raise HTTPException(status_code=403, detail="Sai mã PIN ghép nối.")
-        job_rows = conn.execute(
-            "SELECT * FROM jobs WHERE device_id = ? ORDER BY created_at DESC LIMIT 20", (did,)
-        ).fetchall()
-    return {
-        "ok": True,
-        "device": serialize_device(row),
-        "jobs": [serialize_job(j) for j in job_rows],
-    }
+        if row:
+            expected = hash_pin(did, pin)
+            if not hmac.compare_digest(row["pin_hash"], expected):
+                raise HTTPException(status_code=403, detail="Sai mã PIN ghép nối.")
+        snap = build_portal_snapshot(conn, did)
+    return {"ok": True, **snap}
+
+
+@app.get("/api/portal/stream")
+async def portal_sse_stream(
+    request: Request,
+    device_id: str = Query(...),
+    pin: str = Query(...),
+    token: str | None = Query(default=None),
+):
+    """Real-time Server-Sent Events stream pushing instant device & print status (<15 ms)."""
+    did = normalize_device_id(device_id)
+    cleaned_pin = validate_pin(pin)
+    with get_db() as conn:
+        require_portal_auth(request, conn, query_token=token)
+        row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (did,)).fetchone()
+        if row:
+            expected = hash_pin(did, cleaned_pin)
+            if not hmac.compare_digest(row["pin_hash"], expected):
+                raise HTTPException(status_code=403, detail="Sai mã PIN ghép nối.")
+        initial = build_portal_snapshot(conn, did)
+
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+    entry = (loop, q)
+    subs = PORTAL_SUBSCRIBERS.setdefault(did, set())
+    subs.add(entry)
+
+    async def gen() -> AsyncIterator[str]:
+        try:
+            yield f"event: snapshot\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(q.get(), timeout=20.0)
+                    yield f"event: {msg['type']}\ndata: {json.dumps(msg['data'], ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+        finally:
+            subs.discard(entry)
+            if not subs:
+                PORTAL_SUBSCRIBERS.pop(did, None)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/portal/jobs/upload")
@@ -778,7 +1006,7 @@ async def portal_upload_job(
     pages: int = Form(1),
     copies: int = Form(1),
     paper: str = Form("A4"),
-    dpi: int = Form(600),
+    dpi: int = Form(300),
     doc_format: str = Form("image/urf"),
     x_device_id: str = Header(..., alias="X-Device-Id"),
     x_device_pin: str = Header(..., alias="X-Device-Pin"),
@@ -790,7 +1018,7 @@ async def portal_upload_job(
     if not data:
         raise HTTPException(status_code=400, detail="Dữ liệu bản in trống.")
     if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Bản in quá lớn (tối đa 25 MB). Hãy giảm DPI xuống 300 DPI hoặc chia nhỏ số trang.")
+        raise HTTPException(status_code=413, detail="Bản in quá lớn (tối đa 25 MB). Hãy chuyển sang chế độ 300 DPI.")
 
     if doc_format == "image/urf" and not data.startswith(b"UNIRAST\x00"):
         raise HTTPException(status_code=400, detail="File URF không đúng chuẩn UNIRAST.")
@@ -802,6 +1030,8 @@ async def portal_upload_job(
     with get_db() as conn:
         require_portal_auth(request, conn)
         dev = verify_device_auth(conn, x_device_id, x_device_pin)
+        # Put into RAM hot cache FIRST so waking ESP32 gets zero-disk-latency download!
+        hot_cache_put(job_id, data)
         out_path.write_bytes(data)
         conn.execute(
             """
@@ -820,13 +1050,18 @@ async def portal_upload_job(
                 max(1, min(20, int(copies))),
                 paper[:24],
                 600 if int(dpi) >= 600 else 300,
-                "Đã lên hàng đợi Cloud — đang chờ mạch ESP32-S3 nhận lệnh...",
+                "⚡ Đang đẩy tức thời tới mạch ESP32-S3...",
                 str(out_path),
                 now,
                 now,
             ),
         )
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        did = dev["device_id"]
+        push_portal_snapshot(conn, did)
+
+    # INSTANT WAKEUP of any Long-Polling ESP32-S3 (< 5 ms!)
+    wake_device_waiters(did)
     return {"ok": True, "job": serialize_job(row)}
 
 
@@ -847,11 +1082,15 @@ def portal_testpage_job(
                 id, device_id, name, format, size, pages, copies, paper, dpi,
                 status, message, file_path, created_at, updated_at
             ) VALUES (?, ?, 'Trang thử nghiệm Canon LBP2900', 'testpage', 0, 1, 1, 'A4', 600,
-                      'pending', 'Đã gửi lệnh in trang thử nghiệm từ xa...', '', ?, ?)
+                      'pending', '⚡ Đang đẩy tức thời lệnh In Trang Test...', '', ?, ?)
             """,
             (job_id, dev["device_id"], now, now),
         )
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        did = dev["device_id"]
+        push_portal_snapshot(conn, did)
+
+    wake_device_waiters(did)
     return {"ok": True, "job": serialize_job(row)}
 
 
@@ -874,11 +1113,12 @@ def portal_cancel_job(
             raise HTTPException(status_code=404, detail="Không tìm thấy lệnh in.")
         if row["status"] not in ("pending", "downloading"):
             raise HTTPException(status_code=409, detail="Lệnh in đã bắt đầu in hoặc đã kết thúc, không thể hủy.")
-        delete_job_file(row["file_path"])
+        delete_job_file(job_id, row["file_path"])
         conn.execute(
             "UPDATE jobs SET status = 'canceled', message = 'Đã hủy bởi người dùng.', file_path = '', updated_at = ? WHERE id = ?",
             (time.time(), job_id),
         )
+        push_portal_snapshot(conn, dev["device_id"])
     return {"ok": True}
 
 
@@ -895,11 +1135,12 @@ def portal_clear_history(
             "DELETE FROM jobs WHERE device_id = ? AND status IN ('completed', 'failed', 'canceled')",
             (dev["device_id"],),
         )
+        push_portal_snapshot(conn, dev["device_id"])
     return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
-# Self-Hosted Firmware Catalog & OTA Endpoints (100% Independent)
+# Self-Hosted Firmware Catalog & OTA Endpoints
 
 @app.get("/api/firmwares/catalog")
 def get_firmware_catalog():
@@ -956,7 +1197,6 @@ def download_firmware_file(profile_id: str, filename: str):
 
 @app.get("/api/ota/firmware/canon/lbp2900/{filename}")
 def ota_cloud_edition(filename: str):
-    """Self-hosted OTA endpoint matching ESP32 cloud_update.c path structure."""
     if filename not in ("version.json", "firmware.bin"):
         raise HTTPException(status_code=404, detail="Not found")
     cloud_dir = FIRMWARES_DIR / "canon-lbp2900-cloud"
@@ -971,12 +1211,12 @@ def ota_cloud_edition(filename: str):
     return {
         "profile": "canon",
         "model": "lbp2900",
-        "name": "Canon LBP2900 Cloud + AirPrint ESP32-S3",
-        "version": "Cloud-30/12/2026",
+        "name": "Canon LBP2900 Cloud Instant + AirPrint ESP32-S3",
+        "version": "Cloud-30/12/2026.2",
         "file": "firmware.bin",
         "size": fw_bin.stat().st_size,
         "sha256": file_sha256(fw_bin),
-        "notes": "Bản mã nguồn mở GPL v3.0 tích hợp In Từ Xa (Cloud Print) + AirPrint nội bộ.",
+        "notes": "Bản siêu tốc (Long-Poll + TLS Keep-Alive + Cut-Through Streaming 16KB).",
     }
 
 

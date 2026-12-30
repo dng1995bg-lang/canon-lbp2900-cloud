@@ -31,11 +31,11 @@ const state = {
   requireLogin: true,
   settings: {
     site_title: 'Canon LBP 2900 Cloud Studio',
-    site_subtitle: 'In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3',
+    site_subtitle: 'In từ xa tức thời (Long-Poll) • AirPrint nội bộ • Tự nạp Firmware ESP32-S3',
     cloud_backend_url: 'https://canon-lbp2900-cloud.onrender.com',
     require_login: true,
     default_paper: 'A4',
-    default_dpi: 600,
+    default_dpi: 300,
     default_baudrate: 460800,
     default_darkness: 0,
     admin_username: 'admin',
@@ -50,6 +50,8 @@ const state = {
   selectedProfileId: null,
   detectedCloud: null,
   deferredPwaPrompt: null,
+  sse: null,
+  preRender: { key: '', blob: null, sheets: 0, totalSheets: 0, ms: 0, timer: null, seq: 0 },
 };
 
 function loadSavedDevice() {
@@ -446,15 +448,16 @@ function renderDeviceUI() {
   }
   if (d.online) {
     chip.className = 'status-chip online';
+    const ch = d.instant_channel ? '⚡ Tức thời' : 'Online';
     const pState = d.printer_connected ? `${d.printer_name} sẵn sàng` : 'Chưa cắm máy in USB';
-    txt.textContent = `${d.device_id} • Online (${pState})`;
+    txt.textContent = `${d.device_id} • ${ch} (${pState})`;
   } else {
     chip.className = 'status-chip warn';
     const ago = d.last_seen_ago_s != null ? `(${Math.round(d.last_seen_ago_s)}s trước)` : '(Chưa kết nối)';
     txt.textContent = `${d.device_id} • Offline ${ago}`;
   }
 
-  $('dvOnline').textContent = d.online ? 'ONLINE ✅' : 'OFFLINE';
+  $('dvOnline').textContent = d.online ? (d.instant_channel ? '⚡ TỨC THỜI (LONG-POLL)' : 'ONLINE ✅') : 'OFFLINE';
   $('dvPrinter').textContent = d.printer_connected ? `${d.printer_name} ✅` : 'Chưa cắm USB';
   $('dvIp').textContent = d.ip || '-';
   $('dvRssi').textContent = d.rssi ? `${d.rssi} dBm` : '-';
@@ -480,12 +483,14 @@ function renderJobsUI() {
   wrap.innerHTML = '';
   for (const job of state.jobs) {
     const [label, cls] = statusMap[job.status] || [job.status, 'badge-gray'];
+    const latencyTag = job.dispatch_ms != null ? ` • ⚡ Nhận sau ${job.dispatch_ms} ms` : '';
+    const totalTag = job.total_ms != null ? ` • Tổng ${(job.total_ms / 1000).toFixed(1)}s` : '';
     const div = document.createElement('div');
     div.className = 'job-item';
     div.innerHTML = `
       <div>
         <div class="job-name">${escapeHtml(job.name)}</div>
-        <div class="job-meta">${fmtTime(job.created_at)} • ${job.paper} • ${job.dpi} DPI • ${job.pages} trang × ${job.copies} bản ${job.size ? `• ${fmtBytes(job.size)}` : ''}</div>
+        <div class="job-meta">${fmtTime(job.created_at)} • ${job.paper} • ${job.dpi} DPI • ${job.pages} trang × ${job.copies} bản ${job.size ? `• ${fmtBytes(job.size)}` : ''}${latencyTag}${totalTag}</div>
         ${job.message ? `<div class="job-meta" style="color:#cbd5e1">${escapeHtml(job.message)}</div>` : ''}
       </div>
       <div class="row">
@@ -500,8 +505,42 @@ function renderJobsUI() {
   });
 }
 
+function stopRealtimeStream() {
+  if (state.sse) {
+    state.sse.close();
+    state.sse = null;
+  }
+}
+
+function startRealtimeStream() {
+  stopRealtimeStream();
+  if (!state.authenticated || !state.device.deviceId || !state.device.pin) return;
+  const base = portalApiBase();
+  if (state.backendMode === 'static' && !base) return;
+  const tok = localStorage.getItem(STORAGE_REMOTE_TOKEN) || sessionStorage.getItem(STORAGE_REMOTE_TOKEN) || '';
+  const qs = new URLSearchParams({
+    device_id: state.device.deviceId,
+    pin: state.device.pin,
+    ...(tok ? { token: tok } : {}),
+  });
+  try {
+    const es = new EventSource(`${base}/api/portal/stream?${qs.toString()}`);
+    es.addEventListener('snapshot', (ev) => {
+      try {
+        const snap = JSON.parse(ev.data);
+        state.deviceStatus = snap.device;
+        state.jobs = snap.jobs || [];
+        renderDeviceUI();
+        renderJobsUI();
+      } catch (_) {}
+    });
+    state.sse = es;
+  } catch (_) {}
+}
+
 async function refreshDeviceAndJobs() {
   if (!state.authenticated || !state.device.deviceId || !state.device.pin) {
+    stopRealtimeStream();
     state.deviceStatus = null;
     state.jobs = [];
     renderDeviceUI();
@@ -513,6 +552,7 @@ async function refreshDeviceAndJobs() {
   try {
     const res = await fetch(`${base}/api/portal/device`, { headers: authHeaders() });
     if (res.status === 401) {
+      stopRealtimeStream();
       state.authenticated = false;
       showLock(true);
       return;
@@ -550,6 +590,7 @@ async function pairDevice(deviceId, pin) {
   state.deviceStatus = data.device;
   renderDeviceUI();
   toast(data.message || 'Ghép nối thành công!', 'ok');
+  startRealtimeStream();
   await refreshDeviceAndJobs();
 }
 
@@ -644,11 +685,65 @@ $('optPageMode').addEventListener('change', () => {
   $('optPageCustom').disabled = $('optPageMode').value !== 'custom';
 });
 
-['optPaper', 'optFit', 'optOrient', 'optDarkness', 'optContrast'].forEach((id) => {
+function preRenderKey(src, opts, pages) {
+  return JSON.stringify([
+    src?.name || '',
+    src?.pages?.length || 0,
+    opts.paper,
+    opts.dpi,
+    opts.fit,
+    opts.orientation,
+    opts.copies,
+    opts.nup,
+    opts.darkness,
+    opts.contrast,
+    pages,
+  ]);
+}
+
+function invalidatePreRender() {
+  clearTimeout(state.preRender.timer);
+  state.preRender.seq++;
+  state.preRender.key = '';
+  state.preRender.blob = null;
+  const badge = $('preRenderBadge');
+  if (badge) badge.classList.add('hidden');
+}
+
+function scheduleSpeculativePreRender() {
+  invalidatePreRender();
+  const src = state.source;
+  if (!src || !src.pages || src.pages.length === 0 || src.pages.length > 6) return;
+  const seq = state.preRender.seq;
+  state.preRender.timer = setTimeout(async () => {
+    if (seq !== state.preRender.seq || state.source !== src) return;
+    const opts = getPrintOptions();
+    const pages = parsePageSelection(opts.pageCustom, src.pages.length, opts.pageMode);
+    if (!pages.length || pages.length > 6) return;
+    const key = preRenderKey(src, opts, pages);
+    const t0 = performance.now();
+    try {
+      const rendered = await renderSourceToUrf(src, { ...opts, pages });
+      if (seq !== state.preRender.seq || state.source !== src) return;
+      const ms = Math.round(performance.now() - t0);
+      state.preRender = { ...state.preRender, key, blob: rendered.blob, sheets: rendered.sheets, totalSheets: rendered.totalSheets, ms };
+      const badge = $('preRenderBadge');
+      if (badge) {
+        badge.textContent = `⚡ Bản in đã dựng sẵn trong RAM (${fmtBytes(rendered.blob.size)} • ${ms} ms) — Bấm IN sẽ gửi đi ngay 0 ms chờ!`;
+        badge.classList.remove('hidden');
+      }
+    } catch (_) {}
+  }, 280);
+}
+
+['optPaper', 'optDpi', 'optFit', 'optOrient', 'optPageMode', 'optPageCustom', 'optCopies', 'optNup', 'optDarkness', 'optContrast'].forEach((id) => {
   $(id).addEventListener('input', () => {
     $('darknessVal').textContent = $('optDarkness').value;
     $('contrastVal').textContent = $('optContrast').value;
-    if (state.source) updatePreview();
+    if (state.source) {
+      updatePreview();
+      scheduleSpeculativePreRender();
+    }
   });
 });
 
@@ -695,12 +790,14 @@ async function handleSelectedFile(file) {
     $('loadedFileMeta').textContent = `${state.source.pages.length} trang • ${fmtBytes(file.size)}`;
     $('loadedFileBar').classList.remove('hidden');
     await updatePreview();
+    scheduleSpeculativePreRender();
   } catch (err) {
     toast(err.message || 'Không đọc được file.', 'err');
   }
 }
 
 $('btnClearFile').addEventListener('click', () => {
+  invalidatePreRender();
   if (state.source && state.source.destroy) state.source.destroy();
   state.source = null;
   fileInput.value = '';
@@ -720,6 +817,7 @@ $('btnPreviewText').addEventListener('click', async () => {
   state.source = createTextSource(title, body, $('optPaper').value);
   state.previewPage = 0;
   await updatePreview();
+  scheduleSpeculativePreRender();
 });
 
 async function updatePreview() {
@@ -769,24 +867,33 @@ $('btnSendPrint').addEventListener('click', async () => {
   btn.disabled = true;
   $('printProgressBox').classList.remove('hidden');
   $('printProgressBar').style.width = '0%';
-  $('printProgressLabel').textContent = 'Đang xử lý bản in sang định dạng Canon URF...';
+  $('printProgressLabel').textContent = '⚡ Đang chuẩn bị lệnh in tức thời...';
   $('printProgressPct').textContent = '0%';
 
   try {
-    const rendered = await renderSourceToUrf(
-      src,
-      { ...opts, pages },
-      (frac, curSheet, totalSheets) => {
-        const pct = Math.round(frac * 80);
-        $('printProgressBar').style.width = `${pct}%`;
-        $('printProgressPct').textContent = `${pct}%`;
-        $('printProgressLabel').textContent = `Đang render trang ${curSheet}/${totalSheets} (${opts.dpi} DPI)...`;
-      },
-    );
-
-    $('printProgressLabel').textContent = `Đang gửi lên Cloud (${fmtBytes(rendered.blob.size)})...`;
-    $('printProgressBar').style.width = '90%';
-    $('printProgressPct').textContent = '90%';
+    const tStart = performance.now();
+    const cacheKey = preRenderKey(src, opts, pages);
+    let rendered;
+    if (state.preRender.blob && state.preRender.key === cacheKey) {
+      rendered = { blob: state.preRender.blob, sheets: state.preRender.sheets, totalSheets: state.preRender.totalSheets };
+      $('printProgressLabel').textContent = `⚡ Dùng bản dựng sẵn (0 ms render) — Đang đẩy lên Cloud (${fmtBytes(rendered.blob.size)})...`;
+      $('printProgressBar').style.width = '85%';
+      $('printProgressPct').textContent = '85%';
+    } else {
+      rendered = await renderSourceToUrf(
+        src,
+        { ...opts, pages },
+        (frac, curSheet, totalSheets) => {
+          const pct = Math.round(frac * 80);
+          $('printProgressBar').style.width = `${pct}%`;
+          $('printProgressPct').textContent = `${pct}%`;
+          $('printProgressLabel').textContent = `Đang render trang ${curSheet}/${totalSheets} (${opts.dpi} DPI)...`;
+        },
+      );
+      $('printProgressLabel').textContent = `⚡ Đang đẩy lên Cloud (${fmtBytes(rendered.blob.size)})...`;
+      $('printProgressBar').style.width = '90%';
+      $('printProgressPct').textContent = '90%';
+    }
 
     const fd = new FormData();
     fd.append('file', rendered.blob, 'job.urf');
@@ -806,10 +913,11 @@ $('btnSendPrint').addEventListener('click', async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `Lỗi upload HTTP ${res.status}`);
 
+    const elapsedMs = Math.round(performance.now() - tStart);
     $('printProgressBar').style.width = '100%';
     $('printProgressPct').textContent = '100%';
-    $('printProgressLabel').textContent = '✅ Đã gửi lên Cloud — ESP32-S3 sẽ tự tải và in trong vài giây!';
-    toast('🚀 Đã gửi lệnh in từ xa thành công!', 'ok');
+    $('printProgressLabel').textContent = `⚡ Đã đẩy tức thời trong ${elapsedMs} ms — Canon LBP 2900 đang nhận lệnh!`;
+    toast(`⚡ Đã đẩy lệnh in tức thời trong ${elapsedMs} ms!`, 'ok');
     refreshDeviceAndJobs();
   } catch (err) {
     toast(err.message || 'Lỗi gửi lệnh in.', 'err');
@@ -1080,8 +1188,10 @@ function onUnlocked() {
   syncDeviceInputs();
   checkUrlAutoPair();
   loadFirmwareCatalog();
+  startRealtimeStream();
   refreshDeviceAndJobs();
 }
 
 initAuthAndSettings();
-setInterval(refreshDeviceAndJobs, 5000);
+// Fallback sync every 25s (real-time updates arrive instantly via SSE /api/portal/stream)
+setInterval(refreshDeviceAndJobs, 25000);
