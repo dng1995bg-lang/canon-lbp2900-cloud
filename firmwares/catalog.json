@@ -1,0 +1,65 @@
+{
+  "schema": 1,
+  "profiles": [
+    {
+      "id": "canon-lbp2900-cloud",
+      "name": "Canon LBP 2900 Cloud + AirPrint (Khuyên dùng)",
+      "badge": "CLOUD + AIRPRINT",
+      "recommended": true,
+      "version": "Cloud-30/12/2026",
+      "chip": "ESP32-S3-N16R8",
+      "description": "Bản mã nguồn mở GPL v3.0 tích hợp sẵn In Từ Xa qua Internet (Cloud Print không cần mở port Router) + AirPrint / IPP / Web UI nội bộ cho Canon LBP2900/3000/3010/3050/3100/3250/3300.",
+      "parts": [
+        { "file": "bootloader.bin", "offset": 0 },
+        { "file": "partitions.bin", "offset": 32768 },
+        { "file": "ota_data_initial.bin", "offset": 61440 },
+        { "file": "firmware.bin", "offset": 131072 }
+      ]
+    },
+    {
+      "id": "canon-lbp2900-airprint",
+      "name": "AirPrint ESP — Canon LBP 2900 (Bản nội bộ gốc GPL v3.0)",
+      "badge": "CANON CAPT LAN",
+      "recommended": false,
+      "version": "29/12/2026.1",
+      "chip": "ESP32-S3-N16R8",
+      "description": "Bản gốc mã nguồn mở từ marion001/ESP32s3_N16R8-AirPrint chuyên in Canon CAPT trong mạng Wi-Fi LAN (AirPrint/IPP, Wi-Fi Mesh, Web UI).",
+      "parts": [
+        { "file": "bootloader.bin", "offset": 0 },
+        { "file": "partitions.bin", "offset": 32768 },
+        { "file": "ota_data_initial.bin", "offset": 61440 },
+        { "file": "firmware.bin", "offset": 131072 }
+      ]
+    },
+    {
+      "id": "universal-airprint",
+      "name": "AirPrint ESP — Đa hãng Universal (HP / Brother / Epson / PCL5 / PS)",
+      "badge": "UNIVERSAL LAN",
+      "recommended": false,
+      "version": "29/12/2026.1",
+      "chip": "ESP32-S3-N16R8",
+      "description": "Bản đa hãng mã nguồn mở cho máy in USB dùng PCL5/PCL3/PostScript, Brother brlaser, Epson ESC/P 24-pin, PWG-Raster.",
+      "parts": [
+        { "file": "bootloader.bin", "offset": 0 },
+        { "file": "partitions.bin", "offset": 32768 },
+        { "file": "ota_data_initial.bin", "offset": 61440 },
+        { "file": "firmware.bin", "offset": 131072 }
+      ]
+    },
+    {
+      "id": "thermal-airprint",
+      "name": "AirPrint ESP — Máy in nhiệt tem vận đơn & hóa đơn (TSPL / ZPL / ESC-POS)",
+      "badge": "THERMAL",
+      "recommended": false,
+      "version": "29/12/2026.1",
+      "chip": "ESP32-S3-N16R8",
+      "description": "Hỗ trợ Xprinter, Zebra, Godex, Brother QL, K58/K80 qua USB OTG trên ESP32-S3-N16R8.",
+      "parts": [
+        { "file": "bootloader.bin", "offset": 0 },
+        { "file": "partitions.bin", "offset": 32768 },
+        { "file": "ota_data_initial.bin", "offset": 61440 },
+        { "file": "firmware.bin", "offset": 131072 }
+      ]
+    }
+  ]
+}

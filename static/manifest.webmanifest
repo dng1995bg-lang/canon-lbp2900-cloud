@@ -1,0 +1,16 @@
+{
+  "name": "Canon LBP 2900 Cloud Print & Flasher",
+  "short_name": "LBP2900 Cloud",
+  "description": "In từ xa qua Internet và nạp Firmware ESP32-S3 cho máy in Canon LBP 2900 (Mã nguồn mở GPL v3.0)",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#090d16",
+  "theme_color": "#0ea5e9",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

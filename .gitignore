@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+.venv/
+data/
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+firmware-src/build/
+firmware-src/.pio/
+firmware-src/web/node_modules/
+firmware-src/web/dist/
+firmware-src/managed_components/
+firmware-src/sdkconfig
+firmware-src/sdkconfig.old
+firmware-src/dependencies.lock
+.env
