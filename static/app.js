@@ -1,5 +1,8 @@
 /**
  * Main UI Controller for Canon LBP 2900 Cloud Print & ESP32-S3 Web Flasher Studio.
+ * Works seamlessly in BOTH:
+ *   1. Full Server Mode (FastAPI backend on Render.com / localhost:8088)
+ *   2. Static GitHub Pages Mode (100% self-hosted Web Flasher + Serial Monitor + optional remote Cloud Backend URL)
  */
 
 import {
@@ -8,17 +11,39 @@ import {
   parsePageSelection,
   renderPreviewCanvas,
   renderSourceToUrf,
-} from '/urf-encoder.js';
-import { EspWebFlasher } from '/flasher.js';
-import { SerialMonitorController } from '/serial-monitor.js';
+} from './urf-encoder.js';
+import { EspWebFlasher } from './flasher.js';
+import { SerialMonitorController } from './serial-monitor.js';
 
-const STORAGE_KEY = 'lbp2900_cloud_device_v1';
+const STORAGE_DEVICE_KEY = 'lbp2900_cloud_device_v1';
+const STORAGE_STATIC_CFG = 'lbp2900_static_cfg_v1';
+const STORAGE_STATIC_AUTH = 'lbp2900_static_auth_v1';
+const STORAGE_REMOTE_TOKEN = 'lbp2900_remote_token_v1';
+
+// Default SHA-256("admin:canon2900") for Static GitHub Pages lockscreen (overridable in Settings)
+const DEFAULT_STATIC_USER = 'admin';
+const DEFAULT_STATIC_PASS_HASH = '6b65374f0dc14df4d1ae2c8ea8d7df423c42425e892077aa58778a6efdac91d3';
 
 const state = {
+  backendMode: 'server', // 'server' | 'static'
+  apiBase: '', // '' for same-origin FastAPI, or configured Render URL in static mode
+  authenticated: false,
+  requireLogin: true,
+  settings: {
+    site_title: 'Canon LBP 2900 Cloud Studio',
+    site_subtitle: 'In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3',
+    cloud_backend_url: 'https://canon-lbp2900-cloud.onrender.com',
+    require_login: true,
+    default_paper: 'A4',
+    default_dpi: 600,
+    default_baudrate: 460800,
+    default_darkness: 0,
+    admin_username: 'admin',
+  },
   device: loadSavedDevice(),
   deviceStatus: null,
   jobs: [],
-  inputMode: 'file', // 'file' | 'text'
+  inputMode: 'file',
   source: null,
   previewPage: 0,
   catalog: [],
@@ -29,7 +54,7 @@ const state = {
 
 function loadSavedDevice() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_DEVICE_KEY);
     if (!raw) return { deviceId: '', pin: '' };
     const parsed = JSON.parse(raw);
     return { deviceId: parsed.deviceId || '', pin: parsed.pin || '' };
@@ -40,8 +65,31 @@ function loadSavedDevice() {
 
 function saveDevice(deviceId, pin) {
   state.device = { deviceId: deviceId.trim().toUpperCase(), pin: pin.trim() };
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state.device));
+  localStorage.setItem(STORAGE_DEVICE_KEY, JSON.stringify(state.device));
   syncDeviceInputs();
+}
+
+function loadStaticConfig() {
+  try {
+    const raw = localStorage.getItem(STORAGE_STATIC_CFG);
+    if (raw) return JSON.parse(raw);
+  } catch (_) {}
+  return {
+    ...state.settings,
+    admin_username: DEFAULT_STATIC_USER,
+    pass_hash: DEFAULT_STATIC_PASS_HASH,
+  };
+}
+
+function saveStaticConfig(cfg) {
+  localStorage.setItem(STORAGE_STATIC_CFG, JSON.stringify(cfg));
+}
+
+async function sha256Hex(str) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(buf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 const $ = (id) => document.getElementById(id);
@@ -67,12 +115,265 @@ function fmtTime(ts) {
   return d.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
+function escapeHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function portalApiBase() {
+  if (state.backendMode === 'server') return '';
+  return (state.settings.cloud_backend_url || '').replace(/\/+$/, '');
+}
+
 function authHeaders() {
-  return {
+  const h = {
     'X-Device-Id': state.device.deviceId,
     'X-Device-Pin': state.device.pin,
   };
+  const tok = localStorage.getItem(STORAGE_REMOTE_TOKEN) || sessionStorage.getItem(STORAGE_REMOTE_TOKEN);
+  if (tok) h['Authorization'] = `Bearer ${tok}`;
+  return h;
 }
+
+// ---------------------------------------------------------------------------
+// Lockscreen Clock & Authentication
+
+function updateLockClock() {
+  const now = new Date();
+  const clk = $('lockClock');
+  const dt = $('lockDate');
+  if (clk) clk.textContent = now.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  if (dt) dt.textContent = now.toLocaleDateString('vi-VN', { weekday: 'long', day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+updateLockClock();
+setInterval(updateLockClock, 1000);
+
+function applySettingsToUI(cfg) {
+  state.settings = { ...state.settings, ...cfg };
+  state.requireLogin = Boolean(state.settings.require_login);
+
+  const title = state.settings.site_title || 'Canon LBP 2900 Cloud Studio';
+  const sub = state.settings.site_subtitle || 'In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3';
+  document.title = title;
+  $('brandTitle').textContent = title;
+  $('brandSubtitle').textContent = sub;
+  $('lockTitle').textContent = title;
+
+  $('cfgTitle').value = title;
+  $('cfgSubtitle').value = sub;
+  $('cfgCloudUrl').value = state.settings.cloud_backend_url || '';
+  $('cfgPaper').value = state.settings.default_paper || 'A4';
+  $('cfgDpi').value = String(state.settings.default_dpi || 600);
+  $('cfgBaud').value = String(state.settings.default_baudrate || 460800);
+  $('cfgDarkness').value = String(state.settings.default_darkness || 0);
+  $('cfgRequireLogin').checked = Boolean(state.settings.require_login);
+  $('loginUser').value = state.settings.admin_username || 'admin';
+
+  // Apply defaults to Print & Flasher controls
+  $('optPaper').value = state.settings.default_paper || 'A4';
+  $('optDpi').value = String(state.settings.default_dpi || 600);
+  $('flashBaud').value = String(state.settings.default_baudrate || 460800);
+  $('optDarkness').value = String(state.settings.default_darkness || 0);
+  $('darknessVal').textContent = String(state.settings.default_darkness || 0);
+
+  $('btnLockApp').classList.toggle('hidden', !state.requireLogin);
+}
+
+function showLock(show) {
+  $('lockOverlay').classList.toggle('hidden', !show);
+  if (show) {
+    $('loginError').textContent = '';
+    $('loginPass').value = '';
+    setTimeout(() => $('loginPass').focus(), 50);
+  }
+}
+
+async function initAuthAndSettings() {
+  try {
+    const res = await fetch('./api/auth/status', { cache: 'no-store' });
+    const ct = res.headers.get('content-type') || '';
+    if (res.ok && ct.includes('application/json')) {
+      const data = await res.json();
+      state.backendMode = 'server';
+      applySettingsToUI(data.settings || {});
+      state.authenticated = Boolean(data.authenticated);
+      showLock(!state.authenticated);
+      if (state.authenticated) {
+        onUnlocked();
+      }
+      return;
+    }
+  } catch (_) {}
+
+  // Static GitHub Pages Mode fallback
+  state.backendMode = 'static';
+  $('staticCloudBanner').classList.remove('hidden');
+  $('lockModeNote').textContent = 'Chế độ GitHub Pages tự chủ • Đăng nhập cục bộ bằng SHA-256';
+  const scfg = loadStaticConfig();
+  applySettingsToUI(scfg);
+
+  const savedAuth = localStorage.getItem(STORAGE_STATIC_AUTH) || sessionStorage.getItem(STORAGE_STATIC_AUTH);
+  state.authenticated = !scfg.require_login || savedAuth === scfg.pass_hash;
+  showLock(!state.authenticated);
+  if (state.authenticated) {
+    onUnlocked();
+  }
+}
+
+$('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = $('loginUser').value.trim();
+  const password = $('loginPass').value;
+  const remember = $('loginRemember').checked;
+  const errEl = $('loginError');
+  errEl.textContent = '';
+
+  if (state.backendMode === 'server') {
+    try {
+      const res = await fetch('./api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, remember }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        errEl.textContent = data.detail || 'Đăng nhập thất bại.';
+        return;
+      }
+      if (data.token) {
+        (remember ? localStorage : sessionStorage).setItem(STORAGE_REMOTE_TOKEN, data.token);
+      }
+      applySettingsToUI(data.settings || {});
+      state.authenticated = true;
+      showLock(false);
+      toast(`Chào mừng ${username}! Đã mở khóa hệ thống.`, 'ok');
+      onUnlocked();
+    } catch (err) {
+      errEl.textContent = 'Không kết nối được máy chủ đăng nhập.';
+    }
+  } else {
+    const scfg = loadStaticConfig();
+    const h = await sha256Hex(`${username}:${password}`);
+    if (username !== (scfg.admin_username || DEFAULT_STATIC_USER) || h !== (scfg.pass_hash || DEFAULT_STATIC_PASS_HASH)) {
+      errEl.textContent = 'Sai tên đăng nhập hoặc mật khẩu.';
+      return;
+    }
+    (remember ? localStorage : sessionStorage).setItem(STORAGE_STATIC_AUTH, h);
+    state.authenticated = true;
+    showLock(false);
+    toast(`Đã mở khóa trang cá nhân!`, 'ok');
+    onUnlocked();
+  }
+});
+
+$('btnLockApp').addEventListener('click', async () => {
+  localStorage.removeItem(STORAGE_STATIC_AUTH);
+  sessionStorage.removeItem(STORAGE_STATIC_AUTH);
+  localStorage.removeItem(STORAGE_REMOTE_TOKEN);
+  sessionStorage.removeItem(STORAGE_REMOTE_TOKEN);
+  if (state.backendMode === 'server') {
+    await fetch('./api/auth/logout', { method: 'POST' }).catch(() => {});
+  }
+  state.authenticated = false;
+  showLock(true);
+  toast('Đã khóa hệ thống.');
+});
+
+// ---------------------------------------------------------------------------
+// Admin Customization & Password Change (Tab 5)
+
+$('btnSaveSettings').addEventListener('click', async () => {
+  const payload = {
+    site_title: $('cfgTitle').value.trim(),
+    site_subtitle: $('cfgSubtitle').value.trim(),
+    cloud_backend_url: $('cfgCloudUrl').value.trim(),
+    require_login: $('cfgRequireLogin').checked,
+    default_paper: $('cfgPaper').value,
+    default_dpi: Number($('cfgDpi').value) || 600,
+    default_baudrate: Number($('cfgBaud').value) || 460800,
+    default_darkness: Number($('cfgDarkness').value) || 0,
+  };
+
+  if (state.backendMode === 'server') {
+    try {
+      const res = await fetch('./api/admin/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Lưu cấu hình thất bại.');
+      applySettingsToUI(data.settings || payload);
+      toast(data.message || 'Đã lưu tinh chỉnh!', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  } else {
+    const scfg = { ...loadStaticConfig(), ...payload };
+    saveStaticConfig(scfg);
+    applySettingsToUI(scfg);
+    toast('Đã lưu tinh chỉnh trên trình duyệt!', 'ok');
+  }
+});
+
+$('btnChangeCreds').addEventListener('click', async () => {
+  const curPass = $('cfgCurPass').value;
+  const newUser = $('cfgNewUser').value.trim();
+  const newPass = $('cfgNewPass').value;
+  const newPass2 = $('cfgNewPass2').value;
+
+  if (!curPass) return toast('Vui lòng nhập mật khẩu hiện tại.', 'err');
+  if (!newUser && !newPass) return toast('Hãy nhập tên đăng nhập mới hoặc mật khẩu mới.', 'err');
+  if (newPass && newPass !== newPass2) return toast('Mật khẩu xác nhận không khớp.', 'err');
+  if (newPass && newPass.length < 4) return toast('Mật khẩu mới cần ít nhất 4 ký tự.', 'err');
+
+  if (state.backendMode === 'server') {
+    try {
+      const res = await fetch('./api/admin/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
+        body: JSON.stringify({
+          current_password: curPass,
+          new_username: newUser || null,
+          new_password: newPass || null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'Đổi mật khẩu thất bại.');
+      if (data.token) localStorage.setItem(STORAGE_REMOTE_TOKEN, data.token);
+      applySettingsToUI(data.settings || {});
+      $('cfgCurPass').value = '';
+      $('cfgNewUser').value = '';
+      $('cfgNewPass').value = '';
+      $('cfgNewPass2').value = '';
+      toast('🔐 Đã cập nhật tài khoản/mật khẩu thành công!', 'ok');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  } else {
+    const scfg = loadStaticConfig();
+    const curHash = await sha256Hex(`${scfg.admin_username || DEFAULT_STATIC_USER}:${curPass}`);
+    if (curHash !== (scfg.pass_hash || DEFAULT_STATIC_PASS_HASH)) {
+      return toast('Mật khẩu hiện tại không đúng.', 'err');
+    }
+    const finalUser = newUser || scfg.admin_username || DEFAULT_STATIC_USER;
+    const finalPass = newPass || curPass;
+    const newHash = await sha256Hex(`${finalUser}:${finalPass}`);
+    scfg.admin_username = finalUser;
+    scfg.pass_hash = newHash;
+    saveStaticConfig(scfg);
+    localStorage.setItem(STORAGE_STATIC_AUTH, newHash);
+    applySettingsToUI(scfg);
+    $('cfgCurPass').value = '';
+    $('cfgNewUser').value = '';
+    $('cfgNewPass').value = '';
+    $('cfgNewPass2').value = '';
+    toast('🔐 Đã cập nhật mật khẩu cục bộ thành công!', 'ok');
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Tabs & Deep-Link Auto-Pairing (?pair=ID&pin=PIN)
@@ -99,13 +400,12 @@ function checkUrlAutoPair() {
   const pairPin = params.get('pin');
   if (pairId && pairPin) {
     saveDevice(pairId, pairPin);
-    history.replaceState(null, '', '/');
+    history.replaceState(null, '', location.pathname);
     toast(`Đã tự động ghép nối thiết bị ${pairId.toUpperCase()}!`, 'ok');
     refreshDeviceAndJobs();
   }
 }
 
-// PWA Install Button
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
   state.deferredPwaPrompt = e;
@@ -139,13 +439,11 @@ function renderDeviceUI() {
     txt.textContent = 'Chưa ghép nối ESP32';
     return;
   }
-
   if (!d) {
     chip.className = 'status-chip warn';
     txt.textContent = `${state.device.deviceId} • Đang kiểm tra...`;
     return;
   }
-
   if (d.online) {
     chip.className = 'status-chip online';
     const pState = d.printer_connected ? `${d.printer_name} sẵn sàng` : 'Chưa cắm máy in USB';
@@ -202,24 +500,23 @@ function renderJobsUI() {
   });
 }
 
-function escapeHtml(s) {
-  return String(s || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 async function refreshDeviceAndJobs() {
-  if (!state.device.deviceId || !state.device.pin) {
+  if (!state.authenticated || !state.device.deviceId || !state.device.pin) {
     state.deviceStatus = null;
     state.jobs = [];
     renderDeviceUI();
     renderJobsUI();
     return;
   }
+  const base = portalApiBase();
+  if (state.backendMode === 'static' && !base) return;
   try {
-    const res = await fetch('/api/portal/device', { headers: authHeaders() });
+    const res = await fetch(`${base}/api/portal/device`, { headers: authHeaders() });
+    if (res.status === 401) {
+      state.authenticated = false;
+      showLock(true);
+      return;
+    }
     if (res.status === 403) {
       $('topDeviceChip').className = 'status-chip warn';
       $('topDeviceText').textContent = `${state.device.deviceId} • Sai mã PIN`;
@@ -236,9 +533,15 @@ async function refreshDeviceAndJobs() {
 }
 
 async function pairDevice(deviceId, pin) {
-  const res = await fetch('/api/portal/pair', {
+  const base = portalApiBase();
+  if (state.backendMode === 'static' && !base) {
+    saveDevice(deviceId, pin);
+    toast('Đã lưu Device ID & PIN! Hãy cấu hình Cloud Server URL trong tab Tinh chỉnh để in từ xa.', 'ok');
+    return;
+  }
+  const res = await fetch(`${base}/api/portal/pair`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders() },
     body: JSON.stringify({ device_id: deviceId, pin }),
   });
   const data = await res.json();
@@ -274,8 +577,9 @@ $('btnRefreshDev').addEventListener('click', refreshDeviceAndJobs);
 $('btnRefreshJobs').addEventListener('click', refreshDeviceAndJobs);
 
 async function cancelJob(jobId) {
+  const base = portalApiBase();
   try {
-    const res = await fetch(`/api/portal/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    const res = await fetch(`${base}/api/portal/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: 'POST',
       headers: authHeaders(),
     });
@@ -290,8 +594,9 @@ async function cancelJob(jobId) {
 
 $('btnClearJobs').addEventListener('click', async () => {
   if (!state.device.deviceId) return;
+  const base = portalApiBase();
   try {
-    const res = await fetch('/api/portal/jobs', { method: 'DELETE', headers: authHeaders() });
+    const res = await fetch(`${base}/api/portal/jobs`, { method: 'DELETE', headers: authHeaders() });
     if (res.ok) {
       toast('Đã dọn lịch sử lệnh in cũ.');
       refreshDeviceAndJobs();
@@ -304,8 +609,9 @@ $('btnRemoteTestPage').addEventListener('click', async () => {
     switchTab('devices');
     return toast('Hãy ghép nối mạch ESP32-S3 trước khi in trang thử nghiệm.', 'err');
   }
+  const base = portalApiBase();
   try {
-    const res = await fetch('/api/portal/jobs/testpage', { method: 'POST', headers: authHeaders() });
+    const res = await fetch(`${base}/api/portal/jobs/testpage`, { method: 'POST', headers: authHeaders() });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Không gửi được lệnh.');
     toast('🧪 Đã gửi lệnh In Trang Test từ xa tới Canon LBP 2900!', 'ok');
@@ -373,14 +679,10 @@ dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover
 dropzone.addEventListener('drop', (e) => {
   e.preventDefault();
   dropzone.classList.remove('dragover');
-  if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-    handleSelectedFile(e.dataTransfer.files[0]);
-  }
+  if (e.dataTransfer.files && e.dataTransfer.files[0]) handleSelectedFile(e.dataTransfer.files[0]);
 });
 fileInput.addEventListener('change', () => {
-  if (fileInput.files && fileInput.files[0]) {
-    handleSelectedFile(fileInput.files[0]);
-  }
+  if (fileInput.files && fileInput.files[0]) handleSelectedFile(fileInput.files[0]);
 });
 
 async function handleSelectedFile(file) {
@@ -495,7 +797,8 @@ $('btnSendPrint').addEventListener('click', async () => {
     fd.append('dpi', String(opts.dpi));
     fd.append('doc_format', 'image/urf');
 
-    const res = await fetch('/api/portal/jobs/upload', {
+    const base = portalApiBase();
+    const res = await fetch(`${base}/api/portal/jobs/upload`, {
       method: 'POST',
       headers: authHeaders(),
       body: fd,
@@ -538,13 +841,35 @@ const flasher = new EspWebFlasher({
     $('flashProgressPct').textContent = `${overallPct}%`;
     $('flashProgressLabel').textContent = `Đang nạp ${partName} (${partPct}%) — ${fmtBytes(written)} / ${fmtBytes(total)}`;
   },
-  onStateChange: ({ connected, flashing, chipName }) => {
+  onStateChange: ({ connected, flashing, chipName, macAddr, flashSizeKb }) => {
     $('flashChipBadge').textContent = connected ? chipName || 'Đã kết nối' : 'Chưa kết nối';
     $('flashChipBadge').className = connected ? 'badge badge-cloud' : 'badge badge-gray';
     $('btnConnectEsp').classList.toggle('hidden', connected);
     $('btnDisconnectEsp').classList.toggle('hidden', !connected);
     $('btnStartFlash').disabled = !connected || flashing;
     $('btnDisconnectEsp').disabled = flashing;
+
+    $('chipInfoGrid').classList.toggle('hidden', !connected);
+    if (connected) {
+      $('ciChip').textContent = chipName || '-';
+      $('ciFlash').textContent = flashSizeKb ? `${Math.round(flashSizeKb / 1024)} MB` : '-';
+      $('ciMac').textContent = macAddr || '-';
+
+      const isS3 = /ESP32-S3/i.test(chipName || '');
+      const is16MB = !flashSizeKb || flashSizeKb >= 16384;
+      const warn = $('chipMismatchBanner');
+      if (!isS3 || !is16MB) {
+        warn.innerHTML = `<strong>⚠️ Cảnh báo không tương thích phần cứng Canon LBP 2900:</strong>
+          Mạch bạn đang cắm là <b>${escapeHtml(chipName || 'ESP32')}</b> (${flashSizeKb ? Math.round(flashSizeKb / 1024) + ' MB Flash' : 'chưa rõ Flash'}).
+          Các gói Firmware Canon LBP 2900 yêu cầu mạch <b>ESP32-S3-N16R8 (16 MB Flash + 8 MB PSRAM + cổng USB OTG)</b> vì ESP32 thường không có phần cứng USB Host để giao tiếp máy in USB.
+          Bạn vẫn có thể nạp file <code>.bin</code> riêng cho mạch này bằng tùy chọn <b>"Dùng file .bin tự chọn"</b> bên dưới.`;
+        warn.classList.remove('hidden');
+      } else {
+        warn.classList.add('hidden');
+      }
+    } else {
+      $('chipMismatchBanner').classList.add('hidden');
+    }
   },
 });
 
@@ -552,11 +877,26 @@ async function loadFirmwareCatalog() {
   const box = $('firmwareCatalog');
   box.innerHTML = '<div style="color:var(--muted);font-size:13px">Đang tải danh sách firmware...</div>';
   try {
-    const res = await fetch('/api/firmwares/catalog', { cache: 'no-store' });
-    const data = await res.json();
-    state.catalog = data.profiles || [];
+    let profiles = [];
+    if (state.backendMode === 'server') {
+      const res = await fetch('./api/firmwares/catalog', { cache: 'no-store' });
+      const data = await res.json();
+      profiles = data.profiles || [];
+    } else {
+      const res = await fetch('./firmwares/catalog.json', { cache: 'no-store' });
+      const data = await res.json();
+      profiles = (data.profiles || []).map((p) => ({
+        ...p,
+        parts: (p.parts || []).map((pt) => ({
+          ...pt,
+          offset_hex: pt.offset_hex || '0x' + Number(pt.offset).toString(16),
+          url: `./firmwares/${p.id}/${pt.file}`,
+        })),
+      }));
+    }
+    state.catalog = profiles;
     if (!state.catalog.length) {
-      box.innerHTML = '<div class="alert alert-warn">Chưa có gói firmware sẵn trên server. Bạn có thể chọn nạp file .bin riêng bên dưới.</div>';
+      box.innerHTML = '<div class="alert alert-warn">Chưa có gói firmware sẵn. Bạn có thể chọn nạp file .bin riêng bên dưới.</div>';
       return;
     }
     if (!state.selectedProfileId || !state.catalog.some((p) => p.id === state.selectedProfileId)) {
@@ -575,7 +915,7 @@ function renderCatalog() {
     const card = document.createElement('div');
     card.className = `fw-card ${p.id === state.selectedProfileId ? 'selected' : ''}`;
     const partsHtml = (p.parts || [])
-      .map((pt) => `<span class="part-pill">${escapeHtml(pt.file)} @ ${escapeHtml(pt.offset_hex)} (${fmtBytes(pt.size)})</span>`)
+      .map((pt) => `<span class="part-pill">${escapeHtml(pt.file)} @ ${escapeHtml(pt.offset_hex)}${pt.size ? ` (${fmtBytes(pt.size)})` : ''}</span>`)
       .join('');
     card.innerHTML = `
       <div class="row-between">
@@ -604,9 +944,7 @@ $('btnClearFlashLog').addEventListener('click', () => {
 });
 
 $('btnConnectEsp').addEventListener('click', async () => {
-  if (serialMon.connected) {
-    await serialMon.disconnect();
-  }
+  if (serialMon.connected) await serialMon.disconnect();
   try {
     await flasher.connect(Number($('flashBaud').value));
   } catch (err) {
@@ -635,6 +973,9 @@ $('btnStartFlash').addEventListener('click', async () => {
       }
       if (!parts.length) return toast('Hãy chọn ít nhất 1 file .bin ở mục Tự chọn.', 'err');
     } else {
+      if (!/ESP32-S3/i.test(flasher.chipName || '')) {
+        return toast(`Chip đang cắm (${flasher.chipName}) không phải ESP32-S3-N16R8. Không thể nạp gói Firmware ESP32-S3 vào chip này!`, 'err');
+      }
       const profile = state.catalog.find((p) => p.id === state.selectedProfileId);
       if (!profile) return toast('Chưa chọn gói firmware.', 'err');
       parts = profile.parts.map((pt) => ({ name: pt.file, offset: pt.offset, url: pt.url }));
@@ -735,8 +1076,12 @@ $('btnAutoPairNow').addEventListener('click', async () => {
 // ---------------------------------------------------------------------------
 // Init
 
-syncDeviceInputs();
-checkUrlAutoPair();
-loadFirmwareCatalog();
-refreshDeviceAndJobs();
+function onUnlocked() {
+  syncDeviceInputs();
+  checkUrlAutoPair();
+  loadFirmwareCatalog();
+  refreshDeviceAndJobs();
+}
+
+initAuthAndSettings();
 setInterval(refreshDeviceAndJobs, 5000);

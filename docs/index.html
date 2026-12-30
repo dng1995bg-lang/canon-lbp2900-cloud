@@ -1,0 +1,643 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Canon LBP 2900 Cloud Print &amp; ESP32-S3 Web Flasher</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- ================================================================== -->
+  <!-- LOGIN / LOCKSCREEN OVERLAY                                         -->
+  <!-- ================================================================== -->
+  <div id="lockOverlay" class="lock-overlay hidden">
+    <div class="lock-card">
+      <div id="lockClock" class="lock-clock">00:00</div>
+      <div id="lockDate" class="lock-date"></div>
+      <div class="lock-ico">🔐</div>
+      <h2 id="lockTitle">Canon LBP 2900 Cloud Studio</h2>
+      <p id="lockSub">Đăng nhập để mở khóa In Từ Xa &amp; Trình nạp Firmware ESP32-S3</p>
+      <form id="loginForm" class="lock-form">
+        <div class="field">
+          <label for="loginUser">Tên đăng nhập</label>
+          <input id="loginUser" type="text" value="admin" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label for="loginPass">Mật khẩu truy cập</label>
+          <input id="loginPass" type="password" placeholder="Nhập mật khẩu..." autocomplete="current-password" required />
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);cursor:pointer">
+          <input id="loginRemember" type="checkbox" checked />
+          Nhớ đăng nhập trên trình duyệt này
+        </label>
+        <div id="loginError" class="lock-err"></div>
+        <button id="btnLoginSubmit" class="btn btn-primary btn-lg" type="submit">🔓 Mở khóa hệ thống</button>
+      </form>
+      <div id="lockModeNote" style="margin-top:14px;font-size:11.5px;color:var(--muted)">
+        Bảo vệ PBKDF2-SHA256 • Trang cá nhân tự chủ 100%
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">🖨️</div>
+        <div>
+          <h1 id="brandTitle">Canon LBP 2900 Cloud Studio</h1>
+          <p id="brandSubtitle">In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3 (Mã nguồn mở GPL v3.0)</p>
+        </div>
+      </div>
+      <div class="top-right">
+        <div id="topDeviceChip" class="status-chip">
+          <span class="dot"></span>
+          <span id="topDeviceText">Chưa ghép nối ESP32</span>
+        </div>
+        <button id="btnInstallPwa" class="btn btn-ghost btn-sm hidden" type="button">📲 Cài App</button>
+        <button id="btnLockApp" class="btn btn-ghost btn-sm hidden" type="button" title="Khóa / Đăng xuất">🔒 Khóa</button>
+      </div>
+    </header>
+
+    <!-- Navigation Tabs -->
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-tab active" data-tab="print" type="button">☁️ In Từ Xa (Cloud Print)</button>
+      <button class="nav-tab" data-tab="flasher" type="button">⚡ Nạp Firmware ESP32</button>
+      <button class="nav-tab" data-tab="serial" type="button">📟 Serial Monitor &amp; Wi-Fi</button>
+      <button class="nav-tab" data-tab="devices" type="button">⚙️ Thiết bị &amp; Hướng dẫn</button>
+      <button class="nav-tab" data-tab="settings" type="button">🛠️ Tinh chỉnh &amp; Tài khoản</button>
+    </nav>
+
+    <!-- ================================================================== -->
+    <!-- TAB 1: REMOTE CLOUD PRINT                                          -->
+    <!-- ================================================================== -->
+    <section id="tab-print" class="tab-panel active">
+      <div id="staticCloudBanner" class="alert alert-warn hidden">
+        <strong>Chế độ GitHub Pages tĩnh:</strong> Tab <b>⚡ Nạp Firmware</b> &amp; <b>📟 Serial Monitor</b> hoạt động 100% trực tiếp ngay tại đây.
+        Để dùng <b>In Từ Xa qua Internet</b>, hãy nhập địa chỉ <b>Cloud Server URL</b> (Render/Local) trong tab <b>🛠️ Tinh chỉnh &amp; Tài khoản</b>.
+      </div>
+
+      <div id="unpairedBanner" class="alert alert-warn">
+        <strong>Chưa ghép nối mạch ESP32-S3:</strong> Hãy nạp bản <b>Canon LBP 2900 Cloud + AirPrint</b> ở tab
+        <b>⚡ Nạp Firmware ESP32</b>, kết nối Wi-Fi cho mạch, rồi nhập <b>Device ID + Pair PIN</b> ở tab
+        <b>⚙️ Thiết bị</b> (hoặc mở <b>📟 Serial Monitor</b> để ghép nối tự động 1 chạm!).
+        <div class="row" style="margin-top:8px">
+          <button class="btn btn-amber btn-sm" data-goto="flasher" type="button">⚡ Đi tới Nạp Firmware</button>
+          <button class="btn btn-ghost btn-sm" data-goto="devices" type="button">🔗 Nhập Device ID &amp; PIN</button>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Left Column: Document & Print Options -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">📄 Chọn tài liệu để in từ xa</h2>
+                <p class="card-sub">Hỗ trợ PDF nhiều trang, Ảnh (JPG/PNG/WebP), hoặc gõ nhanh ghi chú từ điện thoại/máy tính ở bất kỳ đâu</p>
+              </div>
+              <button id="btnRemoteTestPage" class="btn btn-ghost btn-sm" type="button" title="Gửi lệnh in trang thử nghiệm tới Canon LBP2900">🧪 In Trang Test</button>
+            </div>
+
+            <div class="mode-switch">
+              <button id="modeFileBtn" class="active" type="button">📁 File PDF / Ảnh</button>
+              <button id="modeTextBtn" type="button">✍️ Gõ văn bản nhanh</button>
+            </div>
+
+            <!-- File Mode -->
+            <div id="fileInputPane">
+              <div id="dropzone" class="dropzone" tabindex="0">
+                <div class="big-ico">📥</div>
+                <strong>Bấm để chọn hoặc kéo thả File PDF / Ảnh vào đây</strong>
+                <span>PDF nhiều trang, JPG, PNG, WebP — Trình duyệt tự xử lý nét 600 DPI gửi tới Canon LBP 2900</span>
+                <input id="fileInput" type="file" accept=".pdf,image/*" class="hidden" />
+              </div>
+              <div id="loadedFileBar" class="switch-row hidden" style="margin-top:12px">
+                <div>
+                  <strong id="loadedFileName">-</strong>
+                  <div id="loadedFileMeta" class="job-meta">-</div>
+                </div>
+                <button id="btnClearFile" class="btn btn-danger btn-sm" type="button">✕ Bỏ chọn</button>
+              </div>
+            </div>
+
+            <!-- Quick Text Mode -->
+            <div id="textInputPane" class="hidden">
+              <div class="field" style="margin-bottom:10px">
+                <label for="quickTitle">Tiêu đề (tùy chọn)</label>
+                <input id="quickTitle" type="text" placeholder="Ví dụ: Đơn giao hàng / Ghi chú..." />
+              </div>
+              <div class="field">
+                <label for="quickBody">Nội dung cần in</label>
+                <textarea id="quickBody" placeholder="Nhập nội dung cần in từ xa tại đây... Hỗ trợ đầy đủ tiếng Việt có dấu và tự động chia trang A4/A5."></textarea>
+              </div>
+              <div class="row" style="margin-top:10px">
+                <button id="btnPreviewText" class="btn btn-ghost btn-sm" type="button">👁️ Xem trước bản in</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2 class="card-title" style="margin-bottom:12px">🎛️ Tùy chọn bản in Canon LBP 2900</h2>
+            <div class="form-grid">
+              <div class="field">
+                <label for="optPaper">Khổ giấy</label>
+                <select id="optPaper">
+                  <option value="A4" selected>A4 (210 × 297 mm)</option>
+                  <option value="A5">A5 (148 × 210 mm)</option>
+                  <option value="A6">A6 (105 × 148 mm)</option>
+                  <option value="Letter">Letter (216 × 279 mm)</option>
+                  <option value="Legal">Legal (216 × 356 mm)</option>
+                  <option value="B5">B5 JIS (182 × 257 mm)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optDpi">Độ phân giải</label>
+                <select id="optDpi">
+                  <option value="600" selected>600 DPI (Sắc nét chuẩn Laser)</option>
+                  <option value="300">300 DPI (Nhanh, tiết kiệm dung lượng)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optFit">Căn khung</label>
+                <select id="optFit">
+                  <option value="fit" selected>Vừa khổ giấy (Không cắt nội dung)</option>
+                  <option value="fill">Lấp đầy khung</option>
+                  <option value="actual">Kích thước gốc (100%)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optOrient">Hướng giấy</label>
+                <select id="optOrient">
+                  <option value="auto" selected>Tự động xoay tối ưu</option>
+                  <option value="portrait">Dọc (Portrait)</option>
+                  <option value="landscape">Ngang (Landscape)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optPageMode">Chọn trang</label>
+                <select id="optPageMode">
+                  <option value="all" selected>Tất cả các trang</option>
+                  <option value="odd">Chỉ trang lẻ (1, 3, 5... — In 2 mặt thủ công)</option>
+                  <option value="even">Chỉ trang chẵn (2, 4, 6...)</option>
+                  <option value="custom">Tùy chọn dải trang...</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optPageCustom">Dải trang (vd: 1-3, 5)</label>
+                <input id="optPageCustom" type="text" placeholder="1-3, 5" disabled />
+              </div>
+              <div class="field">
+                <label for="optCopies">Số bản in (Copies)</label>
+                <input id="optCopies" type="number" min="1" max="20" value="1" />
+              </div>
+              <div class="field">
+                <label for="optNup">Số trang trên 1 tờ giấy</label>
+                <select id="optNup">
+                  <option value="1" selected>1 trang / tờ</option>
+                  <option value="2">2 trang / tờ</option>
+                  <option value="4">4 trang / tờ</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optDarkness">Độ đậm mực: <span id="darknessVal">0</span></label>
+                <input id="optDarkness" type="range" min="-40" max="40" value="0" />
+              </div>
+              <div class="field">
+                <label for="optContrast">Độ tương phản: <span id="contrastVal">0</span></label>
+                <input id="optContrast" type="range" min="-40" max="40" value="0" />
+              </div>
+            </div>
+
+            <div id="printProgressBox" class="hidden" style="margin-top:14px">
+              <div class="row-between" style="font-size:12.5px">
+                <span id="printProgressLabel">Đang chuẩn bị...</span>
+                <strong id="printProgressPct">0%</strong>
+              </div>
+              <div class="progress-wrap"><div id="printProgressBar" class="progress-bar"></div></div>
+            </div>
+
+            <button id="btnSendPrint" class="btn btn-green btn-lg" type="button" style="margin-top:14px">
+              🚀 GỬI LỆNH IN TỪ XA NGAY
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Column: Live Preview & Queue -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">👁️ Xem trước bản in (Đen trắng Laser)</h2>
+              <div class="row">
+                <button id="btnPrevPage" class="btn btn-ghost btn-sm" type="button" disabled>◀</button>
+                <span id="previewPageInfo" style="font-size:12.5px;color:var(--muted)">0 / 0</span>
+                <button id="btnNextPage" class="btn btn-ghost btn-sm" type="button" disabled>▶</button>
+              </div>
+            </div>
+            <div class="preview-box">
+              <canvas id="previewCanvas" class="hidden"></canvas>
+              <div id="previewEmpty" style="color:var(--muted);font-size:13px;text-align:center">
+                Chọn file PDF/Ảnh hoặc nhập văn bản để xem trước chính xác trang in Canon LBP 2900
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">📋 Hàng đợi &amp; Lịch sử in từ xa</h2>
+              <div class="row">
+                <button id="btnRefreshJobs" class="btn btn-ghost btn-sm" type="button">🔄 Cập nhật</button>
+                <button id="btnClearJobs" class="btn btn-ghost btn-sm" type="button">🧹 Dọn lịch sử</button>
+              </div>
+            </div>
+            <div id="jobsList">
+              <div style="color:var(--muted);font-size:13px">Chưa có lệnh in nào.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 2: ESP32-S3 WEB SERIAL FLASHER                                 -->
+    <!-- ================================================================== -->
+    <section id="tab-flasher" class="tab-panel">
+      <div id="webSerialWarn" class="alert alert-warn hidden">
+        ⚠️ Trình duyệt hiện tại không hỗ trợ <b>Web Serial API</b> (ví dụ Safari hoặc điện thoại).
+        Để nạp Firmware qua USB, hãy mở trang này bằng <b>Google Chrome</b> hoặc <b>Microsoft Edge</b> trên máy tính macOS/Windows.
+      </div>
+
+      <div id="chipMismatchBanner" class="alert alert-warn hidden"></div>
+
+      <div class="grid-2">
+        <!-- Left: Firmware Catalog & Custom .bin -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">📦 Chọn Firmware ESP32-S3-N16R8</h2>
+                <p class="card-sub">100% lưu trữ trực tiếp trên hệ thống của bạn — không phụ thuộc bất kỳ trang web ngoài nào!</p>
+              </div>
+              <button id="btnReloadCatalog" class="btn btn-ghost btn-sm" type="button">🔄 Tải lại</button>
+            </div>
+            <div id="firmwareCatalog">Đang tải danh sách firmware...</div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">🗂️ Hoặc nạp file .bin riêng của bạn</h2>
+                <p class="card-sub">Hỗ trợ mọi mạch ESP32 / ESP32-S3: 1 file gộp (0x0) hoặc 4 phân vùng</p>
+              </div>
+              <label style="font-size:13px;cursor:pointer">
+                <input id="useCustomBinToggle" type="checkbox" /> Dùng file .bin tự chọn
+              </label>
+            </div>
+            <div id="customBinPane" class="hidden">
+              <div class="form-grid">
+                <div class="field">
+                  <label>File 1 — Offset 0x0 (bootloader.bin hoặc file gộp)</label>
+                  <input id="customBin0" type="file" accept=".bin" />
+                </div>
+                <div class="field">
+                  <label>File 2 — Offset 0x8000 (partitions.bin)</label>
+                  <input id="customBin8000" type="file" accept=".bin" />
+                </div>
+                <div class="field">
+                  <label>File 3 — Offset 0xf000 (ota_data_initial.bin)</label>
+                  <input id="customBinF000" type="file" accept=".bin" />
+                </div>
+                <div class="field">
+                  <label>File 4 — Offset 0x20000 (firmware.bin)</label>
+                  <input id="customBin20000" type="file" accept=".bin" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: Connection, Hardware Specs, Flash Settings & Logs -->
+        <div>
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">🔌 Kết nối &amp; Cấu hình nạp Flash</h2>
+              <span id="flashChipBadge" class="badge badge-gray">Chưa kết nối</span>
+            </div>
+
+            <div id="chipInfoGrid" class="kv-grid hidden">
+              <div class="kv-box"><div class="k">Chip phát hiện</div><div id="ciChip" class="v">-</div></div>
+              <div class="kv-box"><div class="k">Dung lượng Flash</div><div id="ciFlash" class="v">-</div></div>
+              <div class="kv-box"><div class="k">Địa chỉ MAC</div><div id="ciMac" class="v">-</div></div>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label for="flashBaud">Tốc độ nạp (Baudrate)</label>
+                <select id="flashBaud">
+                  <option value="921600">921,600 bps (Siêu tốc)</option>
+                  <option value="460800" selected>460,800 bps (Nhanh &amp; Ổn định)</option>
+                  <option value="230400">230,400 bps (Tiêu chuẩn)</option>
+                  <option value="115200">115,200 bps (An toàn / Cáp dài)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="flashMode">Flash Mode</label>
+                <select id="flashMode">
+                  <option value="keep" selected>keep (Tự động - Khuyên dùng)</option>
+                  <option value="dio">dio</option>
+                  <option value="qio">qio</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="switch-row">
+              <div>
+                <strong>Xóa toàn bộ Flash trước khi nạp (Clean Flash)</strong>
+                <div class="job-meta">Khuyên bật khi nạp lần đầu để xóa sạch cấu hình cũ</div>
+              </div>
+              <input id="flashEraseAll" type="checkbox" style="width:20px;height:20px" />
+            </div>
+
+            <div class="row" style="margin-top:12px">
+              <button id="btnConnectEsp" class="btn btn-amber" style="flex:1" type="button">🔌 KẾT NỐI ESP32</button>
+              <button id="btnDisconnectEsp" class="btn btn-ghost hidden" type="button">Ngắt kết nối</button>
+            </div>
+
+            <button id="btnStartFlash" class="btn btn-primary btn-lg" style="margin-top:10px" type="button" disabled>
+              ⚡ BẮT ĐẦU NẠP FIRMWARE
+            </button>
+
+            <div id="flashProgressWrap" class="hidden" style="margin-top:12px">
+              <div class="row-between" style="font-size:12.5px">
+                <span id="flashProgressLabel">Đang nạp...</span>
+                <strong id="flashProgressPct">0%</strong>
+              </div>
+              <div class="progress-wrap"><div id="flashProgressBar" class="progress-bar"></div></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">📜 Nhật ký nạp (Flash Logs)</h2>
+              <button id="btnClearFlashLog" class="btn btn-ghost btn-sm" type="button">Xóa log</button>
+            </div>
+            <div id="flashTerminal" class="terminal">[Sẵn sàng] Cắm cáp dữ liệu USB vào cổng UART/COM của mạch ESP32-S3 rồi bấm "KẾT NỐI ESP32".</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 3: SERIAL MONITOR + IMPROV WI-FI + AUTO-PAIRING                -->
+    <!-- ================================================================== -->
+    <section id="tab-serial" class="tab-panel">
+      <div id="autoPairBanner" class="alert alert-ok hidden">
+        <div class="row-between">
+          <div>
+            <strong>✨ Tự động phát hiện mạch ESP32-S3 Cloud Print!</strong>
+            <div id="autoPairText" style="margin-top:3px;font-family:var(--mono)"></div>
+          </div>
+          <button id="btnAutoPairNow" class="btn btn-green" type="button">🔗 Ghép nối 1 chạm vào In Từ Xa</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">📟 Serial Monitor &amp; Cài Wi-Fi qua USB</h2>
+            <p class="card-sub">Xem log khởi động, lấy Device ID + Pair PIN tự động, và gửi Wi-Fi trực tiếp tới ESP32 qua cáp USB (Improv Serial)</p>
+          </div>
+          <span id="serialStats" class="badge badge-gray">OFFLINE • RX 0 B | TX 0 B</span>
+        </div>
+
+        <div class="row" style="margin-bottom:12px">
+          <button id="btnSerialConnect" class="btn btn-primary" type="button">🔌 Kết nối Serial</button>
+          <button id="btnSerialDisconnect" class="btn btn-danger hidden" type="button">Ngắt Serial</button>
+          <select id="serialBaud" style="padding:9px 12px;border-radius:10px;background:var(--bg-input);color:var(--text);border:1px solid var(--border)">
+            <option value="115200" selected>115,200 bps (Mặc định)</option>
+            <option value="74880">74,880 bps (Boot ROM)</option>
+            <option value="460800">460,800 bps</option>
+            <option value="921600">921,600 bps</option>
+          </select>
+          <button id="btnSerialReset" class="btn btn-ghost btn-sm" type="button" disabled>🔄 Reset (RTS)</button>
+          <button id="btnSerialBoot" class="btn btn-ghost btn-sm" type="button" disabled>⬇️ Vào Bootloader</button>
+          <button id="btnSerialDownload" class="btn btn-ghost btn-sm" type="button">💾 Tải .log</button>
+          <button id="btnSerialClear" class="btn btn-ghost btn-sm" type="button">🧹 Xóa</button>
+        </div>
+
+        <div id="serialTerminal" class="terminal" style="height:320px">[Serial Monitor] Bấm "Kết nối Serial" rồi bấm "Reset (RTS)" để xem mã Device ID &amp; Pair PIN của mạch ESP32-S3.</div>
+
+        <div class="row" style="margin-top:10px">
+          <input id="serialInput" type="text" placeholder="Gõ lệnh gửi tới mạch..." style="flex:1;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg-input);color:var(--text)" />
+          <button id="btnSerialSend" class="btn btn-ghost" type="button" disabled>Gửi</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="card-title" style="margin-bottom:6px">📶 Cài nhanh Wi-Fi 2.4 GHz cho ESP32-S3 qua cáp USB (Improv Serial)</h2>
+        <p class="card-sub" style="margin-bottom:12px">Kết nối Serial ở trên rồi nhập tên Wi-Fi &amp; mật khẩu tại đây để mạch tự vào mạng (hoặc kết nối hotspot <code>AirPrint-ESP-...</code> trên điện thoại)</p>
+        <div class="form-grid">
+          <div class="field">
+            <label for="improvSsid">Tên Wi-Fi (2.4 GHz)</label>
+            <input id="improvSsid" type="text" placeholder="Nhập tên mạng Wi-Fi nhà/văn phòng..." />
+          </div>
+          <div class="field">
+            <label for="improvPass">Mật khẩu Wi-Fi</label>
+            <input id="improvPass" type="password" placeholder="Nhập mật khẩu Wi-Fi..." />
+          </div>
+        </div>
+        <button id="btnSendImprov" class="btn btn-green" style="margin-top:12px" type="button" disabled>📡 Gửi Wi-Fi qua USB cho ESP32-S3</button>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 4: DEVICES, PAIRING & HARDWARE GUIDE                           -->
+    <!-- ================================================================== -->
+    <section id="tab-devices" class="tab-panel">
+      <div class="grid-2">
+        <div>
+          <div class="card">
+            <h2 class="card-title" style="margin-bottom:6px">🔗 Ghép nối mạch ESP32-S3 In Từ Xa</h2>
+            <p class="card-sub" style="margin-bottom:12px">Lấy <b>Device ID</b> và <b>Pair PIN</b> từ trang <code>http://&lt;IP-ESP&gt;/cloud</code> hoặc tab <b>📟 Serial Monitor</b>. Chỉ người biết mã PIN mới in được tới máy in của bạn.</p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="pairDeviceId">Mã thiết bị (Device ID)</label>
+                <input id="pairDeviceId" type="text" placeholder="Ví dụ: LBP2900-A1B2C3" />
+              </div>
+              <div class="field">
+                <label for="pairDevicePin">Mã ghép nối (Pair PIN)</label>
+                <input id="pairDevicePin" type="text" placeholder="Ví dụ: 482916" />
+              </div>
+            </div>
+            <div class="row" style="margin-top:12px">
+              <button id="btnPairSave" class="btn btn-primary" type="button">✅ Ghép nối &amp; Lưu thiết bị</button>
+              <button id="btnPairUnlink" class="btn btn-danger btn-sm" type="button">Xóa ghép nối</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">📊 Trạng thái thời gian thực của ESP32-S3</h2>
+              <button id="btnRefreshDev" class="btn btn-ghost btn-sm" type="button">🔄 Làm mới</button>
+            </div>
+            <div id="deviceDetailBox" class="kv-grid">
+              <div class="kv-box"><div class="k">Trạng thái Cloud</div><div id="dvOnline" class="v">-</div></div>
+              <div class="kv-box"><div class="k">Máy in USB</div><div id="dvPrinter" class="v">-</div></div>
+              <div class="kv-box"><div class="k">IP Nội bộ</div><div id="dvIp" class="v">-</div></div>
+              <div class="kv-box"><div class="k">Sóng Wi-Fi</div><div id="dvRssi" class="v">-</div></div>
+              <div class="kv-box"><div class="k">PSRAM trống</div><div id="dvPsram" class="v">-</div></div>
+              <div class="kv-box"><div class="k">Firmware</div><div id="dvFw" class="v">-</div></div>
+            </div>
+            <div id="dvMessage" class="job-meta" style="margin-top:6px"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="card">
+            <h2 class="card-title" style="margin-bottom:10px">🔧 Yêu cầu phần cứng &amp; Hướng dẫn đấu nối Canon LBP 2900</h2>
+            <div class="alert alert-warn" style="margin-bottom:10px">
+              <b>Bắt buộc đúng mạch ESP32-S3-N16R8 (16MB Flash + 8MB PSRAM, 2 cổng USB-C):</b>
+              <ul style="margin:6px 0 0 18px;padding:0">
+                <li>Mạch <b>ESP32 thường (ESP32-WROOM-32 / ESP32-D0WD-V3 4MB)</b> <b>KHÔNG</b> có phần cứng USB Host OTG nên không thể cắm trực tiếp máy in USB Canon LBP 2900.</li>
+                <li>Trên <b>ESP32-S3-N16R8</b>: Cổng <b>UART/COM</b> dùng để nạp Firmware &amp; cấp nguồn 5V; cổng <b>USB/OTG</b> dùng để cắm cáp USB-B sang <b>Canon LBP 2900</b>.</li>
+              </ul>
+            </div>
+            <ol style="font-size:13px;line-height:1.65;color:#cbd5e1;padding-left:18px;margin:0">
+              <li><b>Nếu muốn test In Từ Xa ngay hôm nay trên Mac/Windows/Linux (chưa cần chờ ESP32-S3):</b>
+                <br/>Chạy lệnh <code>python3 tools/pc_cloud_bridge.py --server &lt;URL&gt; --device-id LBP2900-MAC01 --pin 290099</code> trên máy đang cắm máy in Canon LBP 2900.
+              </li>
+              <li><b>Cách vào chế độ Bootloader thủ công khi nạp ESP32:</b>
+                <br/>Giữ chặt nút <b>BOOT</b> → bấm nhả nút <b>RST / EN</b> → thả nút <b>BOOT</b> → bấm <b>KẾT NỐI ESP32</b>.
+              </li>
+              <li><b>Quy trình hoàn chỉnh với ESP32-S3-N16R8 (3 phút):</b>
+                <br/>① Nạp bản <b>Canon LBP 2900 Cloud + AirPrint</b> ở tab ⚡ Nạp Firmware.
+                <br/>② Sang tab 📟 Serial Monitor cài Wi-Fi 2.4 GHz qua USB → bấm <b>Ghép nối 1 chạm</b>.
+                <br/>③ Cắm cáp OTG sang Canon LBP 2900 → In PDF/Ảnh/Văn bản từ mọi nơi qua Internet!
+              </li>
+            </ol>
+
+            <div style="margin-top:14px">
+              <strong style="font-size:13px">Driver USB-UART chính hãng (macOS / Windows):</strong>
+              <div class="row" style="margin-top:8px">
+                <a class="btn btn-ghost btn-sm" href="https://www.wch-ic.com/downloads/CH341SER_ZIP.html" target="_blank" rel="noopener">WCH CH340 / CH343</a>
+                <a class="btn btn-ghost btn-sm" href="https://www.silabs.com/developers/usb-to-uart-bridge-vcp-drivers" target="_blank" rel="noopener">Silicon Labs CP210x</a>
+                <a class="btn btn-ghost btn-sm" href="https://ftdichip.com/drivers/vcp-drivers/" target="_blank" rel="noopener">FTDI VCP</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 5: ADMIN SETTINGS & CUSTOMIZATION                              -->
+    <!-- ================================================================== -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="grid-2">
+        <div>
+          <div class="card">
+            <h2 class="card-title" style="margin-bottom:6px">🎨 Tinh chỉnh giao diện &amp; Mặc định in ấn</h2>
+            <p class="card-sub" style="margin-bottom:14px">Tùy biến tên hệ thống, URL máy chủ Cloud và thông số mặc định cho máy in Canon LBP 2900 của riêng bạn</p>
+
+            <div class="field" style="margin-bottom:10px">
+              <label for="cfgTitle">Tên hiển thị trang web</label>
+              <input id="cfgTitle" type="text" maxlength="80" placeholder="Canon LBP 2900 Cloud Studio" />
+            </div>
+            <div class="field" style="margin-bottom:10px">
+              <label for="cfgSubtitle">Dòng mô tả phụ đề</label>
+              <input id="cfgSubtitle" type="text" maxlength="140" />
+            </div>
+            <div class="field" style="margin-bottom:10px">
+              <label for="cfgCloudUrl">Địa chỉ Cloud Print Server (HTTPS)</label>
+              <input id="cfgCloudUrl" type="text" placeholder="https://canon-lbp2900-cloud.onrender.com" />
+            </div>
+
+            <div class="form-grid" style="margin-top:10px">
+              <div class="field">
+                <label for="cfgPaper">Khổ giấy mặc định</label>
+                <select id="cfgPaper">
+                  <option value="A4">A4</option>
+                  <option value="A5">A5</option>
+                  <option value="A6">A6</option>
+                  <option value="Letter">Letter</option>
+                  <option value="Legal">Legal</option>
+                  <option value="B5">B5</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgDpi">DPI mặc định</label>
+                <select id="cfgDpi">
+                  <option value="600">600 DPI</option>
+                  <option value="300">300 DPI</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgBaud">Baudrate nạp Flash mặc định</label>
+                <select id="cfgBaud">
+                  <option value="921600">921,600 bps</option>
+                  <option value="460800">460,800 bps</option>
+                  <option value="230400">230,400 bps</option>
+                  <option value="115200">115,200 bps</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cfgDarkness">Độ đậm mực mặc định (-40..+40)</label>
+                <input id="cfgDarkness" type="number" min="-40" max="40" value="0" />
+              </div>
+            </div>
+
+            <div class="switch-row" style="margin-top:12px">
+              <div>
+                <strong>Bật màn hình khóa đăng nhập khi mở trang</strong>
+                <div class="job-meta">Ngăn người lạ truy cập vào trình nạp &amp; máy in của bạn</div>
+              </div>
+              <input id="cfgRequireLogin" type="checkbox" checked style="width:20px;height:20px" />
+            </div>
+
+            <button id="btnSaveSettings" class="btn btn-primary btn-lg" style="margin-top:12px" type="button">
+              💾 Lưu toàn bộ tinh chỉnh
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div class="card">
+            <h2 class="card-title" style="margin-bottom:6px">🔑 Đổi tài khoản &amp; Mật khẩu đăng nhập</h2>
+            <p class="card-sub" style="margin-bottom:14px">Mật khẩu được băm bảo mật <b>PBKDF2-HMAC-SHA256 (120.000 vòng)</b>. Nên đổi ngay sau lần đăng nhập đầu tiên!</p>
+
+            <div class="field" style="margin-bottom:10px">
+              <label for="cfgCurPass">Mật khẩu hiện tại *</label>
+              <input id="cfgCurPass" type="password" placeholder="Nhập mật khẩu hiện tại..." autocomplete="current-password" />
+            </div>
+            <div class="field" style="margin-bottom:10px">
+              <label for="cfgNewUser">Tên đăng nhập mới (để trống nếu giữ nguyên)</label>
+              <input id="cfgNewUser" type="text" placeholder="admin" />
+            </div>
+            <div class="field" style="margin-bottom:10px">
+              <label for="cfgNewPass">Mật khẩu mới (tối thiểu 4 ký tự)</label>
+              <input id="cfgNewPass" type="password" placeholder="Nhập mật khẩu mới..." autocomplete="new-password" />
+            </div>
+            <div class="field" style="margin-bottom:14px">
+              <label for="cfgNewPass2">Nhập lại mật khẩu mới</label>
+              <input id="cfgNewPass2" type="password" placeholder="Xác nhận mật khẩu mới..." autocomplete="new-password" />
+            </div>
+
+            <button id="btnChangeCreds" class="btn btn-amber btn-lg" type="button">🔐 Cập nhật Tài khoản / Mật khẩu</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      Canon LBP 2900 Cloud Studio • 100% Self-Hosted &amp; Open Source (GNU GPL v3.0) • Dựa trên dự án mã nguồn mở
+      <a href="https://github.com/marion001/ESP32s3_N16R8-AirPrint" target="_blank" rel="noopener">ESP32s3_N16R8-AirPrint</a> &amp; <code>esptool-js</code>
+    </footer>
+  </div>
+
+  <div id="toastWrap" class="toast-wrap"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

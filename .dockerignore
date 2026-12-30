@@ -9,6 +9,7 @@ __pycache__
 *.db-shm
 data
 tests
+docs
 firmware-src
 .env
 *.command

@@ -259,8 +259,8 @@ export function parsePageSelection(spec, totalPages, mode = 'all') {
 let pdfjsLibPromise = null;
 async function getPdfJs() {
   if (!pdfjsLibPromise) {
-    pdfjsLibPromise = import('/vendor/pdf.min.mjs').then((lib) => {
-      lib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.mjs';
+    pdfjsLibPromise = import('./vendor/pdf.min.mjs').then((lib) => {
+      lib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
       return lib;
     });
   }

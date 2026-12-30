@@ -1,9 +1,10 @@
 /**
  * ESP32 / ESP32-S3 Web Serial Flasher built on official open-source esptool-js.
- * Supports multi-partition catalog images and custom local .bin files (single or 4-part).
+ * Supports multi-partition catalog images, exact chip/flash-size diagnostics,
+ * and custom local .bin files (single or 4-part).
  */
 
-import { ESPLoader, Transport } from '/vendor/esptool-bundle.js';
+import { ESPLoader, Transport } from './vendor/esptool-bundle.js';
 
 function uint8ToBinaryString(bytes) {
   let out = '';
@@ -24,6 +25,7 @@ export class EspWebFlasher {
     this.loader = null;
     this.chipName = '';
     this.macAddr = '';
+    this.flashSizeKb = 0;
     this.connected = false;
     this.flashing = false;
   }
@@ -62,17 +64,23 @@ export class EspWebFlasher {
       terminal: this._terminal(),
     };
     this.loader = new ESPLoader(opts);
-    this.onLog(`[Flasher] Đang kết nối và nhận diện chip ESP32 (${baudrate} bps)...`, 'sys');
+    this.onLog(`[Flasher] Đang kết nối và đọc thông số chip ESP32 (${baudrate} bps)...`, 'sys');
     this.chipName = await this.loader.main();
     try {
       this.macAddr = await this.loader.chip.readMac(this.loader);
     } catch (_) {
       this.macAddr = '';
     }
+    try {
+      this.flashSizeKb = await this.loader.getFlashSize();
+    } catch (_) {
+      this.flashSizeKb = 0;
+    }
     this.connected = true;
     this._emitState();
-    this.onLog(`[Flasher] ✅ Đã kết nối: ${this.chipName}${this.macAddr ? ` • MAC ${this.macAddr}` : ''}`, 'ok');
-    return { chipName: this.chipName, macAddr: this.macAddr };
+    const flashLabel = this.flashSizeKb ? ` • Flash ${Math.round(this.flashSizeKb / 1024)} MB` : '';
+    this.onLog(`[Flasher] ✅ Đã kết nối: ${this.chipName}${flashLabel}${this.macAddr ? ` • MAC ${this.macAddr}` : ''}`, 'ok');
+    return { chipName: this.chipName, macAddr: this.macAddr, flashSizeKb: this.flashSizeKb };
   }
 
   async disconnect() {
@@ -88,13 +96,11 @@ export class EspWebFlasher {
     this.port = null;
     this.chipName = '';
     this.macAddr = '';
+    this.flashSizeKb = 0;
     this._emitState();
     this.onLog('[Flasher] Đã ngắt kết nối cổng USB.', 'sys');
   }
 
-  /**
-   * Flashes an array of parts: [{ name, offset, url? , bytes? }]
-   */
   async flashParts(parts, { eraseAll = false, flashMode = 'keep', flashFreq = 'keep' } = {}) {
     if (!this.connected || !this.loader) {
       throw new Error('Chưa kết nối mạch ESP32. Hãy bấm "Kết nối ESP32" trước.');
@@ -158,7 +164,7 @@ export class EspWebFlasher {
         },
       });
 
-      this.onLog('[Flash] ✅ Nạp xong toàn bộ phân vùng! Đang khởi động lại mạch ESP32-S3...', 'ok');
+      this.onLog('[Flash] ✅ Nạp xong toàn bộ phân vùng! Đang khởi động lại mạch ESP32...', 'ok');
       try {
         await this.loader.after('hard_reset');
       } catch (_) {
@@ -169,7 +175,7 @@ export class EspWebFlasher {
           await this.transport.setRTS(false);
         } catch (__) {}
       }
-      this.onLog('[Flash] 🎉 Hoàn tất! Bạn có thể chuyển sang tab Serial Monitor để xem Device ID & Pair PIN hoặc cấu hình Wi-Fi.', 'ok');
+      this.onLog('[Flash] 🎉 Hoàn tất! Chuyển sang tab Serial Monitor để xem Device ID & Pair PIN hoặc gửi Wi-Fi qua USB.', 'ok');
     } finally {
       this.flashing = false;
       this._emitState();
@@ -183,6 +189,7 @@ export class EspWebFlasher {
         flashing: this.flashing,
         chipName: this.chipName,
         macAddr: this.macAddr,
+        flashSizeKb: this.flashSizeKb,
       });
     }
   }

@@ -1,13 +1,15 @@
 """Canon LBP 2900 Cloud Print Relay & ESP32-S3 Web Flasher Studio.
 
 Self-hosted, open-source (GNU GPL v3.0) production FastAPI server providing:
-  1. Remote Cloud Print Relay over HTTPS (zero router port forwarding).
-  2. Device heartbeat, live Canon LBP 2900 status, and print job queue (SQLite WAL).
-  3. Self-hosted ESP32-S3 Web Serial Flasher firmware catalog & OTA endpoint.
+  1. Secure Admin Login (PBKDF2-HMAC-SHA256 + signed HttpOnly session cookie) & live customization settings.
+  2. Remote Cloud Print Relay over HTTPS (zero router port forwarding).
+  3. Device heartbeat, live Canon LBP 2900 status, and print job queue (SQLite WAL).
+  4. Self-hosted ESP32-S3 Web Serial Flasher firmware catalog & OTA endpoint.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -36,6 +38,14 @@ DB_PATH = DATA_DIR / "cloud_print.db"
 ONLINE_THRESHOLD_S = 25.0
 JOB_TTL_S = 1800.0  # 30 minutes max retention for unprinted jobs
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB max URF upload
+SESSION_COOKIE_NAME = "lbp2900_session"
+SESSION_TTL_S = 30 * 24 * 3600  # 30 days when "Remember me" is checked
+SESSION_SHORT_TTL_S = 12 * 3600
+
+DEFAULT_ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
+DEFAULT_ADMIN_PASS = os.environ.get("ADMIN_PASSWORD", "canon2900")
+DEFAULT_CLOUD_URL = os.environ.get("CLOUD_BACKEND_URL", "https://canon-lbp2900-cloud.onrender.com")
+
 SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,40}$")
 PIN_RE = re.compile(r"^[A-Za-z0-9_-]{4,24}$")
@@ -44,8 +54,31 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 
+# ---------------------------------------------------------------------------
+# Crypto Helpers (PBKDF2-HMAC-SHA256 + Signed Session Tokens)
+
 def hash_pin(device_id: str, pin: str) -> str:
     return hashlib.sha256(f"lbp2900-cloud:{device_id.upper()}:{pin}".encode("utf-8")).hexdigest()
+
+
+def hash_password(password: str, salt_hex: str | None = None) -> str:
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 120_000)
+    return f"pbkdf2$120000${salt.hex()}${dk.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        parts = stored.split("$")
+        if len(parts) != 4 or parts[0] != "pbkdf2":
+            return False
+        iters = int(parts[1])
+        salt = bytes.fromhex(parts[2])
+        expected = bytes.fromhex(parts[3])
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+        return hmac.compare_digest(actual, expected)
+    except Exception:
+        return False
 
 
 def normalize_device_id(device_id: str) -> str:
@@ -62,6 +95,16 @@ def validate_pin(pin: str) -> str:
     return cleaned
 
 
+def is_https_request(request: Request) -> bool:
+    if os.environ.get("COOKIE_SECURE", "0") == "1":
+        return True
+    proto = request.headers.get("x-forwarded-proto", "")
+    return proto.lower() == "https" or request.url.scheme == "https"
+
+
+# ---------------------------------------------------------------------------
+# SQLite Storage (WAL mode)
+
 @contextmanager
 def get_db() -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
@@ -73,9 +116,29 @@ def get_db() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def get_setting(conn: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
 def init_db() -> None:
     with get_db() as conn:
         conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS devices (
@@ -116,6 +179,82 @@ def init_db() -> None:
             """
         )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_device_created ON jobs(device_id, created_at DESC)")
+
+        # Initialize default credentials & customization settings once
+        defaults = {
+            "session_secret": secrets.token_hex(32),
+            "admin_username": DEFAULT_ADMIN_USER,
+            "admin_password_hash": hash_password(DEFAULT_ADMIN_PASS),
+            "require_login": "1",
+            "site_title": "Canon LBP 2900 Cloud Studio",
+            "site_subtitle": "In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3",
+            "cloud_backend_url": DEFAULT_CLOUD_URL,
+            "default_paper": "A4",
+            "default_dpi": "600",
+            "default_baudrate": "460800",
+            "default_darkness": "0",
+        }
+        for k, v in defaults.items():
+            conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
+
+
+def public_settings(conn: sqlite3.Connection) -> dict[str, Any]:
+    return {
+        "require_login": get_setting(conn, "require_login", "1") == "1",
+        "site_title": get_setting(conn, "site_title", "Canon LBP 2900 Cloud Studio"),
+        "site_subtitle": get_setting(conn, "site_subtitle", "In từ xa qua Internet • AirPrint nội bộ • Tự nạp Firmware ESP32-S3"),
+        "cloud_backend_url": get_setting(conn, "cloud_backend_url", DEFAULT_CLOUD_URL),
+        "default_paper": get_setting(conn, "default_paper", "A4"),
+        "default_dpi": int(get_setting(conn, "default_dpi", "600")),
+        "default_baudrate": int(get_setting(conn, "default_baudrate", "460800")),
+        "default_darkness": int(get_setting(conn, "default_darkness", "0")),
+        "admin_username": get_setting(conn, "admin_username", DEFAULT_ADMIN_USER),
+    }
+
+
+def sign_session(secret_hex: str, username: str, ttl_s: int) -> str:
+    exp = int(time.time()) + ttl_s
+    payload = json.dumps({"u": username, "e": exp}, separators=(",", ":")).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    sig = hmac.new(secret_hex.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def verify_session_token(conn: sqlite3.Connection, token: str | None) -> str | None:
+    if not token or "." not in token:
+        return None
+    try:
+        b64, sig = token.split(".", 1)
+        secret_hex = get_setting(conn, "session_secret", "")
+        if not secret_hex:
+            return None
+        expected = hmac.new(secret_hex.encode("utf-8"), b64.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        pad = "=" * ((4 - len(b64) % 4) % 4)
+        data = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
+        if int(data.get("e", 0)) < int(time.time()):
+            return None
+        user = str(data.get("u", ""))
+        if user != get_setting(conn, "admin_username", DEFAULT_ADMIN_USER):
+            return None
+        return user
+    except Exception:
+        return None
+
+
+def require_portal_auth(request: Request, conn: sqlite3.Connection) -> str:
+    if get_setting(conn, "require_login", "1") != "1":
+        return get_setting(conn, "admin_username", DEFAULT_ADMIN_USER)
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        auth = request.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    user = verify_session_token(conn, token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Vui lòng đăng nhập để sử dụng tính năng này.")
+    return user
 
 
 def delete_job_file(file_path: str) -> None:
@@ -206,6 +345,26 @@ def file_sha256(path: Path) -> str:
 # ---------------------------------------------------------------------------
 # Request Schemas
 
+class LoginRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=40)
+    password: str = Field(..., min_length=1, max_length=128)
+    remember: bool = True
+
+
+class AdminSettingsRequest(BaseModel):
+    site_title: str | None = Field(default=None, max_length=80)
+    site_subtitle: str | None = Field(default=None, max_length=140)
+    cloud_backend_url: str | None = Field(default=None, max_length=180)
+    require_login: bool | None = None
+    default_paper: str | None = None
+    default_dpi: int | None = None
+    default_baudrate: int | None = None
+    default_darkness: int | None = None
+    current_password: str | None = None
+    new_username: str | None = Field(default=None, max_length=40)
+    new_password: str | None = Field(default=None, max_length=128)
+
+
 class DevicePollRequest(BaseModel):
     device_id: str = Field(..., min_length=3, max_length=40)
     pin: str = Field(..., min_length=4, max_length=24)
@@ -240,7 +399,7 @@ init_db()
 
 app = FastAPI(
     title="Canon LBP 2900 Cloud Print & ESP32-S3 Web Flasher",
-    version="1.0.0",
+    version="1.1.0",
     docs_url=None,
     redoc_url=None,
 )
@@ -258,7 +417,6 @@ async def security_headers(request: Request, call_next):
     resp = await call_next(request)
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "same-origin")
-    # Allow Web Serial API explicitly
     resp.headers.setdefault("Permissions-Policy", "serial=(self)")
     return resp
 
@@ -278,14 +436,142 @@ def health_check(request: Request):
     return {
         "ok": True,
         "service": "canon-lbp2900-cloud",
-        "version": "1.0.0",
+        "version": "1.1.0",
         "devices_online": online,
         "jobs_active": pending,
     }
 
 
 # ---------------------------------------------------------------------------
-# ESP32-S3 Device Endpoints (Outbound HTTPS from ESP32)
+# Authentication & Admin Customization Endpoints
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    with get_db() as conn:
+        req_login = get_setting(conn, "require_login", "1") == "1"
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        if not token:
+            auth = request.headers.get("authorization", "")
+            if auth.lower().startswith("bearer "):
+                token = auth[7:].strip()
+        user = verify_session_token(conn, token)
+        authed = (not req_login) or bool(user)
+        return {
+            "ok": True,
+            "require_login": req_login,
+            "authenticated": authed,
+            "username": user or (get_setting(conn, "admin_username", DEFAULT_ADMIN_USER) if not req_login else ""),
+            "settings": public_settings(conn),
+        }
+
+
+@app.post("/api/auth/login")
+def auth_login(req: LoginRequest, request: Request, response: Response):
+    with get_db() as conn:
+        expected_user = get_setting(conn, "admin_username", DEFAULT_ADMIN_USER)
+        stored_hash = get_setting(conn, "admin_password_hash", "")
+        user_ok = hmac.compare_digest(req.username.strip(), expected_user)
+        pass_ok = verify_password(req.password, stored_hash)
+        if not (user_ok and pass_ok):
+            raise HTTPException(status_code=401, detail="Sai tên đăng nhập hoặc mật khẩu.")
+        secret_hex = get_setting(conn, "session_secret", "")
+        ttl = SESSION_TTL_S if req.remember else SESSION_SHORT_TTL_S
+        token = sign_session(secret_hex, expected_user, ttl)
+        settings = public_settings(conn)
+
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        max_age=ttl if req.remember else None,
+        httponly=True,
+        samesite="lax",
+        secure=is_https_request(request),
+        path="/",
+    )
+    return {
+        "ok": True,
+        "authenticated": True,
+        "username": expected_user,
+        "token": token,
+        "settings": settings,
+    }
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response):
+    response.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/admin/settings")
+def update_admin_settings(req: AdminSettingsRequest, request: Request, response: Response):
+    with get_db() as conn:
+        require_portal_auth(request, conn)
+        if req.site_title is not None and req.site_title.strip():
+            set_setting(conn, "site_title", req.site_title.strip()[:80])
+        if req.site_subtitle is not None:
+            set_setting(conn, "site_subtitle", req.site_subtitle.strip()[:140])
+        if req.cloud_backend_url is not None and req.cloud_backend_url.strip():
+            u = req.cloud_backend_url.strip().rstrip("/")
+            if not (u.startswith("https://") or u.startswith("http://")):
+                raise HTTPException(status_code=400, detail="URL Cloud Server phải bắt đầu bằng https:// hoặc http://")
+            set_setting(conn, "cloud_backend_url", u[:180])
+        if req.require_login is not None:
+            set_setting(conn, "require_login", "1" if req.require_login else "0")
+        if req.default_paper in ("A4", "A5", "A6", "Letter", "Legal", "B5"):
+            set_setting(conn, "default_paper", req.default_paper)
+        if req.default_dpi in (300, 600):
+            set_setting(conn, "default_dpi", str(req.default_dpi))
+        if req.default_baudrate in (115200, 230400, 460800, 921600):
+            set_setting(conn, "default_baudrate", str(req.default_baudrate))
+        if req.default_darkness is not None:
+            val = max(-40, min(40, int(req.default_darkness)))
+            set_setting(conn, "default_darkness", str(val))
+
+        cred_changed = False
+        if req.new_password or (req.new_username and req.new_username.strip()):
+            if not req.current_password:
+                raise HTTPException(status_code=400, detail="Cần nhập mật khẩu hiện tại để đổi tài khoản/mật khẩu.")
+            if not verify_password(req.current_password, get_setting(conn, "admin_password_hash", "")):
+                raise HTTPException(status_code=403, detail="Mật khẩu hiện tại không đúng.")
+            if req.new_username and req.new_username.strip():
+                nu = req.new_username.strip()
+                if not re.match(r"^[A-Za-z0-9._-]{3,32}$", nu):
+                    raise HTTPException(status_code=400, detail="Tên đăng nhập phải dài 3–32 ký tự (chữ, số, ., _, -).")
+                set_setting(conn, "admin_username", nu)
+                cred_changed = True
+            if req.new_password:
+                if len(req.new_password) < 4:
+                    raise HTTPException(status_code=400, detail="Mật khẩu mới phải có ít nhất 4 ký tự.")
+                set_setting(conn, "admin_password_hash", hash_password(req.new_password))
+                cred_changed = True
+
+        new_token = None
+        if cred_changed:
+            # Rotate session token cleanly with updated username
+            uname = get_setting(conn, "admin_username", DEFAULT_ADMIN_USER)
+            new_token = sign_session(get_setting(conn, "session_secret", ""), uname, SESSION_TTL_S)
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=new_token,
+                max_age=SESSION_TTL_S,
+                httponly=True,
+                samesite="lax",
+                secure=is_https_request(request),
+                path="/",
+            )
+        settings = public_settings(conn)
+
+    return {
+        "ok": True,
+        "message": "Đã lưu cấu hình & tinh chỉnh thành công!",
+        "token": new_token,
+        "settings": settings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# ESP32-S3 Device Endpoints (Outbound HTTPS from ESP32 / PC Bridge)
 
 @app.post("/api/device/poll")
 def device_poll(req: DevicePollRequest):
@@ -403,13 +689,14 @@ def device_update_job_status(job_id: str, req: DeviceJobStatusRequest):
 
 
 # ---------------------------------------------------------------------------
-# User Web Portal Endpoints (Authenticated with Device ID + Pair PIN)
+# User Web Portal Endpoints (Protected by Portal Login + Device ID/PIN)
 
 @app.post("/api/portal/pair")
-def portal_pair(req: PortalPairRequest):
+def portal_pair(req: PortalPairRequest, request: Request):
     did = normalize_device_id(req.device_id)
     pin = validate_pin(req.pin)
     with get_db() as conn:
+        require_portal_auth(request, conn)
         row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (did,)).fetchone()
         if not row:
             return {
@@ -439,12 +726,14 @@ def portal_pair(req: PortalPairRequest):
 
 @app.get("/api/portal/device")
 def portal_get_device(
+    request: Request,
     x_device_id: str = Header(..., alias="X-Device-Id"),
     x_device_pin: str = Header(..., alias="X-Device-Pin"),
 ):
     did = normalize_device_id(x_device_id)
     pin = validate_pin(x_device_pin)
     with get_db() as conn:
+        require_portal_auth(request, conn)
         cleanup_stale_jobs(conn)
         row = conn.execute("SELECT * FROM devices WHERE device_id = ?", (did,)).fetchone()
         if not row:
@@ -483,6 +772,7 @@ def portal_get_device(
 
 @app.post("/api/portal/jobs/upload")
 async def portal_upload_job(
+    request: Request,
     file: UploadFile = File(...),
     name: str = Form("Tài liệu in từ xa"),
     pages: int = Form(1),
@@ -510,6 +800,7 @@ async def portal_upload_job(
     now = time.time()
 
     with get_db() as conn:
+        require_portal_auth(request, conn)
         dev = verify_device_auth(conn, x_device_id, x_device_pin)
         out_path.write_bytes(data)
         conn.execute(
@@ -541,12 +832,14 @@ async def portal_upload_job(
 
 @app.post("/api/portal/jobs/testpage")
 def portal_testpage_job(
+    request: Request,
     x_device_id: str = Header(..., alias="X-Device-Id"),
     x_device_pin: str = Header(..., alias="X-Device-Pin"),
 ):
     job_id = f"job_{secrets.token_hex(8)}"
     now = time.time()
     with get_db() as conn:
+        require_portal_auth(request, conn)
         dev = verify_device_auth(conn, x_device_id, x_device_pin)
         conn.execute(
             """
@@ -565,12 +858,14 @@ def portal_testpage_job(
 @app.post("/api/portal/jobs/{job_id}/cancel")
 def portal_cancel_job(
     job_id: str,
+    request: Request,
     x_device_id: str = Header(..., alias="X-Device-Id"),
     x_device_pin: str = Header(..., alias="X-Device-Pin"),
 ):
     if not SAFE_NAME_RE.match(job_id):
         raise HTTPException(status_code=400, detail="Invalid job id")
     with get_db() as conn:
+        require_portal_auth(request, conn)
         dev = verify_device_auth(conn, x_device_id, x_device_pin)
         row = conn.execute(
             "SELECT id, device_id, status, file_path FROM jobs WHERE id = ?", (job_id,)
@@ -589,10 +884,12 @@ def portal_cancel_job(
 
 @app.delete("/api/portal/jobs")
 def portal_clear_history(
+    request: Request,
     x_device_id: str = Header(..., alias="X-Device-Id"),
     x_device_pin: str = Header(..., alias="X-Device-Pin"),
 ):
     with get_db() as conn:
+        require_portal_auth(request, conn)
         dev = verify_device_auth(conn, x_device_id, x_device_pin)
         conn.execute(
             "DELETE FROM jobs WHERE device_id = ? AND status IN ('completed', 'failed', 'canceled')",
@@ -675,7 +972,7 @@ def ota_cloud_edition(filename: str):
         "profile": "canon",
         "model": "lbp2900",
         "name": "Canon LBP2900 Cloud + AirPrint ESP32-S3",
-        "version": "30/12/2026.1",
+        "version": "Cloud-30/12/2026",
         "file": "firmware.bin",
         "size": fw_bin.stat().st_size,
         "sha256": file_sha256(fw_bin),

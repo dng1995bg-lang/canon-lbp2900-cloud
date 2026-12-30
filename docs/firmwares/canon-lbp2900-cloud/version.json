@@ -1,0 +1,10 @@
+{
+  "profile": "canon",
+  "model": "lbp2900",
+  "name": "Canon LBP 2900 Cloud + AirPrint ESP32-S3",
+  "version": "Cloud-30/12/2026",
+  "file": "firmware.bin",
+  "size": 1999808,
+  "sha256": "65c861155216528bafb319a76a54d5443218a77bf231896ee3008efc5cfe85ff",
+  "notes": "Bản mã nguồn mở GPL v3.0 tích hợp In Từ Xa qua Internet (Cloud Print) + AirPrint / IPP nội bộ."
+}
